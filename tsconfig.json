@@ -1,0 +1,44 @@
+{
+  "compilerOptions": {
+    // tsc is insanely drunk with internal resolutions currently, this at least silences it so we can ship things
+    // the installed versions are still the same as before, but the bumped tsc version might have made it stricter
+    "skipLibCheck": true,
+    "target": "ES2016",
+    "module": "commonjs",
+    "lib": ["es2020", "dom", "es5"],
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "composite": true,
+    "isolatedModules": true,
+    /* Strict Type-Checking Options */
+    "strict": true,
+
+    /* Module Resolution Options */
+    "moduleResolution": "node",
+    "resolveJsonModule": true,
+    "baseUrl": "./packages",
+    "paths": {
+      "@keepkey/*": ["$1/src/*"]
+    },
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+
+    /* Experimental Options */
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true
+  },
+  "files": [],
+  "exclude": ["node_modules", "dist", "integration", "examples"],
+  "references": [
+    { "path": "./integration" },
+    { "path": "./packages/hdwallet-core" },
+    { "path": "./packages/hdwallet-keepkey" },
+    { "path": "./packages/hdwallet-keepkey-chromeusb" },
+    { "path": "./packages/hdwallet-keepkey-electron" },
+    { "path": "./packages/hdwallet-keepkey-nodehid" },
+    { "path": "./packages/hdwallet-keepkey-nodewebusb" },
+    { "path": "./packages/hdwallet-keepkey-tcp" },
+    { "path": "./packages/hdwallet-keepkey-webusb" }
+  ]
+}

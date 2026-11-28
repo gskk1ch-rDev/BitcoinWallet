@@ -1,0 +1,4216 @@
+import "regenerator-runtime/runtime";
+
+import * as core from "@keepkey/hdwallet-core";
+import * as keepkey from "@keepkey/hdwallet-keepkey";
+import * as keepkeyTcp from "@keepkey/hdwallet-keepkey-tcp";
+import * as keepkeyWebUSB from "@keepkey/hdwallet-keepkey-webusb";
+import * as sigUtil from "@metamask/eth-sig-util";
+import { TypedData } from "eip-712";
+import $ from "jquery";
+import Web3 from "web3";
+
+import { initializeBlockchainHeaders } from "./blockchainTools";
+import { CHAIN_CONFIGS } from "./chains";
+import {
+  BITCOIN_TOOLS,
+  COSMOS_TOOLS,
+  DOGECOIN_TOOLS,
+  ETHEREUM_TOOLS,
+  initializeToolPanels,
+  LITECOIN_TOOLS,
+  RIPPLE_TOOLS,
+  THORCHAIN_TOOLS,
+} from "./developerTools";
+import {
+  arkeoAddClaimTx,
+  arkeoBondProviderTx,
+  arkeoClaimArkeoTx,
+  arkeoClaimContractIncomeTx,
+  arkeoClaimEthTx,
+  arkeoCloseContractTx,
+  arkeoModProviderTx,
+  arkeoOpenContractTx,
+  arkeoTransferClaimTx,
+} from "./json/arkeo/arkeoAminoTx.json";
+import * as btcBech32TxJson from "./json/btcBech32Tx.json";
+import * as btcSegWitTxJson from "./json/btcSegWitTx.json";
+import * as btcTxJson from "./json/btcTx.json";
+import {
+  cosmosDelegateTx,
+  cosmosIBCTransferTx,
+  cosmosRedelegateTx,
+  cosmosRewardsTx,
+  cosmosTransferTx,
+  cosmosUndelegateTx,
+} from "./json/cosmos/cosmosAminoTx.json";
+import * as dashTxJson from "./json/dashTx.json";
+import * as dogeTxJson from "./json/dogeTx.json";
+import { eip712, txs } from "./json/ethereum/ethTx.json";
+import { openSeaListNFTMessage } from "./json/ethereum/OpenSea-ethSignTypedDataV4.json";
+import * as ltcTxJson from "./json/ltcTx.json";
+import { mayachainUnsignedTx } from "./json/mayachainTx.json";
+import {
+  osmosisDelegateTx,
+  osmosisIBCTransferTx,
+  osmosisLPAddTx,
+  osmosisLPRemoveTx,
+  osmosisRedelegateTx,
+  osmosisRewardsTx,
+  osmosisSendTx,
+  osmosisSwapTx,
+  osmosisUndelegateTx,
+} from "./json/osmosis/osmosisAminoTx.json";
+import * as rippleTxJson from "./json/rippleTx.json";
+import {
+  thorchainBitcoinBaseTx,
+  thorchainEthereumBaseTx,
+  thorchainRouterAbi,
+  thorchainUnsignedTx,
+} from "./json/thorchainTx.json";
+const keyring = new core.Keyring();
+
+const mnemonic = "alcohol woman abuse must during monitor noble actual mixed trade anger aisle";
+
+/**
+ * BIP39 Path Editor - Creates an interactive path editor with +/- controls and help
+ */
+class BIP39PathEditor {
+  private container: JQuery<HTMLElement>;
+  private segments: { value: number; hardened: boolean; label: string }[];
+  private onChangeCallback?: (path: string) => void;
+
+  constructor(containerId: string, defaultPath: string = "m/44'/60'/0'/0/0") {
+    this.container = $(`#${containerId}`);
+    this.segments = this.parsePath(defaultPath);
+    this.render();
+  }
+
+  private parsePath(path: string): { value: number; hardened: boolean; label: string }[] {
+    const labels = ["Purpose", "Coin", "Account", "Change", "Index"];
+    const parts = path.replace(/^m\//, "").split("/");
+    return parts.map((part, i) => {
+      const hardened = part.endsWith("'");
+      const value = parseInt(part.replace("'", ""));
+      return {
+        value: hardened && value >= 0x80000000 ? value - 0x80000000 : value,
+        hardened,
+        label: labels[i] || `Level ${i}`,
+      };
+    });
+  }
+
+  private render(): void {
+    this.container.empty();
+
+    const editor = $('<div class="path-editor"></div>');
+    const segmentsRow = $('<div class="path-segments-row"></div>');
+
+    // Add "m/" prefix
+    segmentsRow.append('<span class="path-separator">m/</span>');
+
+    // Render each segment
+    this.segments.forEach((segment, index) => {
+      if (index > 0) {
+        segmentsRow.append('<span class="path-separator">/</span>');
+      }
+
+      const segmentDiv = $('<div class="path-segment"></div>');
+
+      // Label at top
+      segmentDiv.append(`<span class="path-segment-label">${segment.label}</span>`);
+
+      // Value row: controls + input + hardened
+      const valueRow = $('<div class="path-segment-value"></div>');
+
+      // Input field (defined first so it can be used in +/- handlers)
+      const input = $(`<input type="number" min="0" value="${segment.value}" />`);
+      input.on("input", () => {
+        segment.value = Math.max(0, parseInt(input.val() as string) || 0);
+        this.updateDisplay();
+        this.triggerChange();
+      });
+
+      // +/- controls
+      const controls = $('<div class="path-controls"></div>');
+      const btnMinus = $('<button class="button button-outline">−</button>');
+      const btnPlus = $('<button class="button button-outline">+</button>');
+
+      btnPlus.on("click", (e) => {
+        e.preventDefault();
+        segment.value++;
+        input.val(segment.value);
+        this.updateDisplay();
+        this.triggerChange();
+      });
+
+      btnMinus.on("click", (e) => {
+        e.preventDefault();
+        if (segment.value > 0) {
+          segment.value--;
+          input.val(segment.value);
+          this.updateDisplay();
+          this.triggerChange();
+        }
+      });
+
+      controls.append(btnMinus, btnPlus);
+      valueRow.append(controls);
+      valueRow.append(input);
+
+      // Hardened toggle (for first 3 segments typically)
+      if (index < 3) {
+        const toggle = $('<div class="hardened-toggle"></div>');
+        const checkboxId = `hardened-${Date.now()}-${index}`;
+        const checkbox = $(`<input type="checkbox" id="${checkboxId}" ${segment.hardened ? "checked" : ""} />`);
+        checkbox.on("change", () => {
+          segment.hardened = checkbox.is(":checked");
+          this.updateDisplay();
+          this.triggerChange();
+        });
+        const label = $(`<label for="${checkboxId}">′</label>`);
+        toggle.append(checkbox, label);
+        valueRow.append(toggle);
+      }
+
+      segmentDiv.append(valueRow);
+      segmentsRow.append(segmentDiv);
+    });
+
+    editor.append(segmentsRow);
+
+    // Display current path at bottom
+    const display = $('<div class="path-display"></div>');
+    editor.append(display);
+
+    this.container.append(editor);
+    this.updateDisplay();
+  }
+
+  private updateDisplay(): void {
+    const path = this.getPath();
+    this.container.find(".path-display").text(`Current path: ${path}`);
+  }
+
+  private triggerChange(): void {
+    if (this.onChangeCallback) {
+      this.onChangeCallback(this.getPath());
+    }
+  }
+
+  public getPath(): string {
+    const parts = this.segments.map((seg) => `${seg.value}${seg.hardened ? "'" : ""}`);
+    return `m/${parts.join("/")}`;
+  }
+
+  public getAddressNList(): number[] {
+    return core.bip32ToAddressNList(this.getPath());
+  }
+
+  public onChange(callback: (path: string) => void): void {
+    this.onChangeCallback = callback;
+  }
+
+  public setPath(path: string): void {
+    this.segments = this.parsePath(path);
+    this.render();
+  }
+}
+
+const keepkeyAdapter = keepkeyWebUSB.WebUSBKeepKeyAdapter.useKeyring(keyring);
+const kkbridgeAdapter = keepkeyTcp.TCPKeepKeyAdapter.useKeyring(keyring);
+const kkemuAdapter = keepkeyTcp.TCPKeepKeyAdapter.useKeyring(keyring);
+window["keyring"] = keyring;
+
+window.localStorage.debug = "*";
+
+let wallet;
+window["wallet"] = wallet;
+
+const $keepkey = $("#keepkey");
+const $keepkeybridge = $("#keepkeybridge");
+const $kkemu = $("#kkemu");
+const $keyring = $("#keyring");
+
+$keepkey.on("click", async (e) => {
+  e.preventDefault();
+  wallet = await keepkeyAdapter.pairDevice(undefined, /*tryDebugLink=*/ true);
+  window["wallet"] = wallet;
+  $("#keyring select").val(await wallet.transport.getDeviceID());
+});
+
+$keepkeybridge.on("click", async (e) => {
+  e.preventDefault();
+  wallet = await kkbridgeAdapter.pairDevice("http://localhost:1646");
+  window["wallet"] = wallet;
+  $("#keyring select").val(await wallet.transport.getDeviceID());
+});
+
+$kkemu.on("click", async (e) => {
+  e.preventDefault();
+  wallet = await kkemuAdapter.pairDevice("http://localhost:5000");
+  window["wallet"] = wallet;
+  $("#keyring select").val(await wallet.transport.getDeviceID());
+});
+
+// Update settings button visibility based on wallet connection
+function updateSettingsButtonVisibility() {
+  if (wallet && wallet.transport) {
+    $("#settings-button").addClass("visible");
+    $("#dev-header-initial").hide();
+  } else {
+    $("#settings-button").removeClass("visible");
+    $("#dev-header-initial").show();
+  }
+}
+
+async function deviceConnected(deviceId) {
+  wallet = keyring.get(deviceId);
+  const deviceOption = $("<option></option>")
+    .attr("value", deviceId)
+    .text(deviceId + " - " + (await wallet.getVendor()));
+
+  // Add to main keyring dropdown
+  if (!$keyring.find(`option[value="${deviceId}"]`).length) {
+    $keyring.append(deviceOption.clone());
+  }
+
+  // Add to settings keyring dropdown
+  if (!$("#settings-keyring").find(`option[value="${deviceId}"]`).length) {
+    $("#settings-keyring").append(deviceOption.clone());
+  }
+
+  // Update settings button visibility
+  updateSettingsButtonVisibility();
+}
+
+/**
+ * START UP
+ * Initialize all adapters on page load
+ */
+(async () => {
+  keyring.onAny((name: string[], ...values: any[]) => {
+    const [[deviceId, event]] = values;
+    const { from_wallet = false, message_type } = event;
+    const direction = from_wallet ? "🔑" : "💻";
+    console.debug(`${deviceId} ${direction} ${message_type}`, event);
+
+    const log = document.getElementById("eventLog");
+    log.innerHTML += `<div class="eventEntry">Event: ${name}<br />Values: ${JSON.stringify(values)}</div>`;
+    log.scrollTop = log.scrollHeight;
+  });
+
+  keyring.on(["*", "*", core.Events.CONNECT], async (deviceId) => {
+    await deviceConnected(deviceId);
+  });
+
+  keyring.on(["*", "*", core.Events.DISCONNECT], async (deviceId) => {
+    $keyring.find(`option[value="${deviceId}"]`).remove();
+    $("#settings-keyring").find(`option[value="${deviceId}"]`).remove();
+    updateSettingsButtonVisibility();
+  });
+
+  keyring.on(["*", "*", core.Events.PIN_REQUEST], () => window["pinOpen"]());
+  keyring.on(["*", "*", core.Events.PASSPHRASE_REQUEST], () => window["passphraseOpen"]());
+  try {
+    await kkbridgeAdapter.pairDevice("http://localhost:1646");
+  } catch (e) {
+    console.error("Could not initialize keepkey bridge", e);
+  }
+
+  for (const deviceID of Object.keys(keyring.wallets)) {
+    await deviceConnected(deviceID);
+  }
+  $keyring.change(async () => {
+    if (wallet) {
+      await wallet.disconnect();
+    }
+    const deviceID = $keyring.find(":selected").val() as string;
+    wallet = keyring.get(deviceID);
+    if (wallet) {
+      if (wallet.transport) {
+        await wallet.transport.connect();
+        if (keepkey.isKeepKey(wallet)) {
+          console.info("try connect debuglink");
+          await wallet.transport.tryConnectDebugLink();
+        }
+      }
+      // Initializing a native wallet will immediately prompt for the mnemonic
+      if ((await wallet.getModel()) !== "Native") {
+        await wallet.initialize();
+      }
+    }
+    window["wallet"] = wallet;
+  });
+  wallet = keyring.get();
+  window["wallet"] = wallet;
+  if (wallet) {
+    const deviceID = await wallet.getDeviceID();
+    $keyring.val(deviceID).change();
+  }
+})();
+
+window["handlePinDigit"] = function (digit) {
+  const input = document.getElementById("#pinInput") as HTMLInputElement;
+  if (digit === "") {
+    input.value = input.value.slice(0, -1);
+  } else {
+    input.value += digit.toString();
+  }
+};
+
+window["pinOpen"] = function () {
+  document.getElementById("#pinModal").className = "modal opened";
+};
+
+window["pinEntered"] = function () {
+  const input = document.getElementById("#pinInput") as HTMLInputElement;
+  wallet.sendPin(input.value);
+  document.getElementById("#pinModal").className = "modal";
+};
+
+window["passphraseOpen"] = function () {
+  document.getElementById("#passphraseModal").className = "modal opened";
+};
+
+window["passphraseEntered"] = function () {
+  const input = document.getElementById("#passphraseInput") as HTMLInputElement;
+  wallet.sendPassphrase(input.value);
+  document.getElementById("#passphraseModal").className = "modal";
+};
+
+window["mnemonicOpen"] = function () {
+  document.getElementById("#mnemonicModal").className = "modal opened";
+};
+
+window["mnemonicEntered"] = async function () {
+  const input = document.getElementById("#mnemonicInput") as HTMLInputElement;
+  wallet.loadDevice({ mnemonic: input.value });
+  document.getElementById("#mnemonicModal").className = "modal";
+};
+
+window["useTestWallet"] = async function () {
+  console.warn("Native wallet removed — useTestWallet unavailable");
+};
+
+/**
+ * SETTINGS MODAL
+ */
+window["openSettingsModal"] = function () {
+  // Sync the device selection from main keyring to settings
+  const selectedDevice = $("#keyring").val();
+  $("#settings-keyring").val(selectedDevice);
+
+  document.getElementById("#settingsModal").className = "modal opened";
+};
+
+window["closeSettingsModal"] = function () {
+  document.getElementById("#settingsModal").className = "modal";
+};
+
+// Settings button click handler
+$("#settings-button").on("click", () => {
+  window["openSettingsModal"]();
+});
+
+// Settings modal device pairing buttons
+$("#settings-keepkey").on("click", async (e) => {
+  e.preventDefault();
+  wallet = await keepkeyAdapter.pairDevice(undefined, /*tryDebugLink=*/ true);
+  window["wallet"] = wallet;
+  const deviceID = await wallet.transport.getDeviceID();
+  $("#keyring").val(deviceID);
+  $("#settings-keyring").val(deviceID);
+  updateSettingsButtonVisibility();
+});
+
+$("#settings-keepkeybridge").on("click", async (e) => {
+  e.preventDefault();
+  wallet = await kkbridgeAdapter.pairDevice("http://localhost:1646");
+  window["wallet"] = wallet;
+  const deviceID = await wallet.transport.getDeviceID();
+  $("#keyring").val(deviceID);
+  $("#settings-keyring").val(deviceID);
+  updateSettingsButtonVisibility();
+});
+
+$("#settings-kkemu").on("click", async (e) => {
+  e.preventDefault();
+  wallet = await kkemuAdapter.pairDevice("http://localhost:5000");
+  window["wallet"] = wallet;
+  const deviceID = await wallet.transport.getDeviceID();
+  $("#keyring").val(deviceID);
+  $("#settings-keyring").val(deviceID);
+  updateSettingsButtonVisibility();
+});
+
+// Settings modal device management buttons
+$("#settings-getLabel").on("click", async () => {
+  if (!wallet) {
+    $("#settings-manageResults").val("No wallet?");
+    return;
+  }
+  const label = await wallet.getLabel();
+  $("#settings-manageResults").val(label);
+  $("#manageResults").val(label);
+});
+
+$("#settings-getFirmware").on("click", async () => {
+  if (!wallet) {
+    $("#settings-manageResults").val("No wallet?");
+    return;
+  }
+  const firmware = JSON.stringify(await wallet.getFirmwareVersion());
+  $("#settings-manageResults").val(firmware);
+  $("#manageResults").val(firmware);
+});
+
+$("#settings-doPing").on("click", async () => {
+  if (!wallet) {
+    $("#settings-manageResults").val("No wallet?");
+    return;
+  }
+  const result = await wallet.ping({ msg: "Hello KeepKey!" });
+  $("#settings-manageResults").val(result.msg);
+  $("#manageResults").val(result.msg);
+});
+
+$("#settings-doDisconnect").on("click", async () => {
+  if (!wallet) {
+    $("#settings-manageResults").val("No wallet?");
+    return;
+  }
+  await wallet.disconnect();
+  $("#settings-manageResults").val("Disconnected");
+  $("#manageResults").val("Disconnected");
+  updateSettingsButtonVisibility();
+  window["closeSettingsModal"]();
+});
+
+// Sync device selection between main and settings dropdowns
+$("#settings-keyring").on("change", async () => {
+  const deviceID = $("#settings-keyring").val() as string;
+  $("#keyring").val(deviceID).trigger("change");
+});
+
+/**
+ * SCREEN NAVIGATION
+ */
+
+// Helper function to switch modes with smooth scroll
+function switchToMode(mode: "kyc" | "developer") {
+  // Smooth scroll to top first
+  window.scrollTo({ top: 0, behavior: "smooth" });
+
+  // Small delay to let scroll start, then switch views
+  setTimeout(() => {
+    // Hide welcome screen
+    $("#welcome-screen").removeClass("active");
+
+    // Show mode switcher in header
+    $("#mode-switcher").addClass("active");
+
+    // Update active mode buttons
+    if (mode === "kyc") {
+      $("#kyc-screen").addClass("active");
+      $("#developer-screen").removeClass("active");
+      $("#switch-to-kyc").addClass("active-mode");
+      $("#switch-to-dev").removeClass("active-mode");
+    } else {
+      $("#developer-screen").addClass("active");
+      $("#kyc-screen").removeClass("active");
+      $("#switch-to-dev").addClass("active-mode");
+      $("#switch-to-kyc").removeClass("active-mode");
+    }
+  }, 150);
+}
+
+// Welcome screen choices
+$("#choice-user").on("click", function () {
+  switchToMode("kyc");
+});
+
+$("#choice-developer").on("click", function () {
+  switchToMode("developer");
+});
+
+// Mode switcher buttons in header
+$("#switch-to-kyc").on("click", function () {
+  switchToMode("kyc");
+});
+
+$("#switch-to-dev").on("click", function () {
+  switchToMode("developer");
+});
+
+// Back buttons
+$("#kyc-back, #dev-back").on("click", function () {
+  $(".app-screen").removeClass("active");
+  $("#welcome-screen").addClass("active");
+  $("#mode-switcher").removeClass("active");
+  $(".mode-btn").removeClass("active-mode");
+  // Reset KYC result display
+  $("#kyc-result").hide();
+  // Scroll to top
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+/**
+ * INITIALIZE CHAIN INFO TABLE (Architecture Grouped)
+ */
+function initializeChainInfoTable() {
+  const tableBody = $("#chain-info-table-body");
+  tableBody.empty();
+
+  // Create table header
+  const thead = $("<thead>");
+  const headerRow = $("<tr>");
+  headerRow.append($("<th>").css({ "font-size": "1.2em", padding: "1.5em" }).text("Architecture"));
+  headerRow.append($("<th>").css({ "font-size": "1.2em", padding: "1.5em" }).text("Icon"));
+  headerRow.append($("<th>").css({ "font-size": "1.2em", padding: "1.5em" }).text("Chain"));
+  headerRow.append($("<th>").css({ "font-size": "1.2em", padding: "1.5em" }).text("CAIP-2 Identifier"));
+  thead.append(headerRow);
+  tableBody.append(thead);
+
+  // Create table body
+  const tbody = $("<tbody>");
+
+  // Group 1: UTXO Chains (individual rows)
+  const utxoChains = CHAIN_CONFIGS.filter((c) => c.architecture === "UTXO");
+  utxoChains.forEach((chain, index) => {
+    const row = $("<tr>").attr("data-chain-id", chain.id);
+
+    // Architecture cell (only for first UTXO row)
+    if (index === 0) {
+      const archCell = $("<td>")
+        .attr("rowspan", utxoChains.length)
+        .css({
+          "font-weight": "700",
+          "font-size": "1.5em",
+          color: "#F7931A",
+          "border-right": "2px solid rgba(255, 255, 255, 0.1)",
+          "vertical-align": "middle",
+          padding: "1.5em",
+        })
+        .text("UTXO");
+      row.append(archCell);
+    }
+
+    // Icon cell
+    const iconCell = $("<td>").css({
+      "text-align": "center",
+      padding: "1.2em",
+    });
+    if (chain.icon) {
+      iconCell.append(
+        $("<img>").attr("src", chain.icon).css({
+          width: "50px",
+          height: "50px",
+          "object-fit": "contain",
+          "border-radius": "50%",
+          background: "rgba(255, 255, 255, 0.05)",
+          padding: "6px",
+        })
+      );
+    }
+    row.append(iconCell);
+
+    // Chain name cell
+    const nameCell = $("<td>")
+      .css({
+        "font-weight": "700",
+        "font-size": "1.4em",
+        color: chain.color,
+        padding: "1.2em",
+      })
+      .text(chain.name);
+    row.append(nameCell);
+
+    // CAIP cell
+    const caipCell = $("<td>")
+      .css({
+        "font-family": "'Courier New', monospace",
+        "font-size": "1.1em",
+        opacity: "0.9",
+        color: "var(--keepkey-light-gray)",
+        padding: "1.2em",
+        "word-break": "break-all",
+      })
+      .text(chain.caip);
+    row.append(caipCell);
+
+    tbody.append(row);
+  });
+
+  // Group 2: EVM Chains (single grouped row)
+  const evmRow = $("<tr>").attr("data-chain-id", "ethereum").attr("data-architecture", "EVM");
+
+  const evmArchCell = $("<td>")
+    .css({
+      "font-weight": "700",
+      "font-size": "1.5em",
+      color: "#627EEA",
+      "border-right": "2px solid rgba(255, 255, 255, 0.1)",
+      padding: "1.5em",
+    })
+    .text("EVM");
+  evmRow.append(evmArchCell);
+
+  // EVM icon
+  const evmIconCell = $("<td>")
+    .css({
+      "text-align": "center",
+      padding: "1.2em",
+    })
+    .append(
+      $("<img>")
+        .attr("src", "https://api.keepkey.info/coins/" + btoa("eip155:1/slip44:60") + ".png")
+        .css({
+          width: "50px",
+          height: "50px",
+          "object-fit": "contain",
+          "border-radius": "50%",
+          background: "rgba(255, 255, 255, 0.05)",
+          padding: "6px",
+        })
+    );
+  evmRow.append(evmIconCell);
+
+  const evmNameCell = $("<td>")
+    .css({
+      "font-weight": "700",
+      "font-size": "1.4em",
+      color: "#627EEA",
+      padding: "1.2em",
+    })
+    .html("All EVM Chains <span style='opacity: 0.6; font-size: 0.85em;'>(eip155:*)</span>");
+  evmRow.append(evmNameCell);
+
+  const evmDescCell = $("<td>")
+    .css({
+      "font-family": "'Courier New', monospace",
+      "font-size": "1.1em",
+      opacity: "0.9",
+      color: "var(--keepkey-light-gray)",
+      padding: "1.2em",
+    })
+    .text("eip155:*/slip44:60 - Supports ALL EVM chains");
+  evmRow.append(evmDescCell);
+
+  tbody.append(evmRow);
+
+  // Group 3: Tendermint Chains (individual rows)
+  const tendermintChains = CHAIN_CONFIGS.filter((c) => c.architecture === "Tendermint");
+  tendermintChains.forEach((chain, index) => {
+    const row = $("<tr>").attr("data-chain-id", chain.id);
+
+    // Architecture cell (only for first Tendermint row)
+    if (index === 0) {
+      const archCell = $("<td>")
+        .attr("rowspan", tendermintChains.length)
+        .css({
+          "font-weight": "700",
+          "font-size": "1.5em",
+          color: "#2E3148",
+          "border-right": "2px solid rgba(255, 255, 255, 0.1)",
+          "vertical-align": "middle",
+          padding: "1.5em",
+        })
+        .text("Cosmos");
+      row.append(archCell);
+    }
+
+    // Icon cell
+    const iconCell = $("<td>").css({
+      "text-align": "center",
+      padding: "1.2em",
+    });
+    if (chain.icon) {
+      iconCell.append(
+        $("<img>").attr("src", chain.icon).css({
+          width: "50px",
+          height: "50px",
+          "object-fit": "contain",
+          "border-radius": "50%",
+          background: "rgba(255, 255, 255, 0.05)",
+          padding: "6px",
+        })
+      );
+    }
+    row.append(iconCell);
+
+    // Chain name cell
+    const nameCell = $("<td>")
+      .css({
+        "font-weight": "700",
+        "font-size": "1.4em",
+        color: chain.color,
+        padding: "1.2em",
+      })
+      .text(chain.name);
+    row.append(nameCell);
+
+    // CAIP cell
+    const caipCell = $("<td>")
+      .css({
+        "font-family": "'Courier New', monospace",
+        "font-size": "1.1em",
+        opacity: "0.9",
+        color: "var(--keepkey-light-gray)",
+        padding: "1.2em",
+        "word-break": "break-all",
+      })
+      .text(chain.caip);
+    row.append(caipCell);
+
+    tbody.append(row);
+  });
+
+  // Group 4: XRP Ledger (single row)
+  const xrpChain = CHAIN_CONFIGS.find((c) => c.architecture === "XRP");
+  if (xrpChain) {
+    const xrpRow = $("<tr>").attr("data-chain-id", xrpChain.id);
+
+    const xrpArchCell = $("<td>")
+      .css({
+        "font-weight": "700",
+        "font-size": "1.5em",
+        color: "#23292F",
+        "border-right": "2px solid rgba(255, 255, 255, 0.1)",
+        padding: "1.5em",
+      })
+      .text("XRP");
+    xrpRow.append(xrpArchCell);
+
+    // Icon cell
+    const iconCell = $("<td>").css({
+      "text-align": "center",
+      padding: "1.2em",
+    });
+    if (xrpChain.icon) {
+      iconCell.append(
+        $("<img>").attr("src", xrpChain.icon).css({
+          width: "50px",
+          height: "50px",
+          "object-fit": "contain",
+          "border-radius": "50%",
+          background: "rgba(255, 255, 255, 0.05)",
+          padding: "6px",
+        })
+      );
+    }
+    xrpRow.append(iconCell);
+
+    const xrpNameCell = $("<td>")
+      .css({
+        "font-weight": "700",
+        "font-size": "1.4em",
+        color: xrpChain.color,
+        padding: "1.2em",
+      })
+      .text(xrpChain.name);
+    xrpRow.append(xrpNameCell);
+
+    const xrpCaipCell = $("<td>")
+      .css({
+        "font-family": "'Courier New', monospace",
+        "font-size": "1.1em",
+        opacity: "0.9",
+        color: "var(--keepkey-light-gray)",
+        padding: "1.2em",
+        "word-break": "break-all",
+      })
+      .text(xrpChain.caip);
+    xrpRow.append(xrpCaipCell);
+
+    tbody.append(xrpRow);
+  }
+
+  tableBody.append(tbody);
+}
+
+// Initialize table on load
+initializeChainInfoTable();
+
+// Initialize blockchain tool headers
+initializeBlockchainHeaders(CHAIN_CONFIGS);
+
+// Initialize developer tool panels
+initializeToolPanels("bitcoin-tools-container", BITCOIN_TOOLS);
+initializeToolPanels("ethereum-tools-container", ETHEREUM_TOOLS);
+initializeToolPanels("cosmos-tools-container", COSMOS_TOOLS);
+initializeToolPanels("thorchain-tools-container", THORCHAIN_TOOLS);
+initializeToolPanels("litecoin-tools-container", LITECOIN_TOOLS);
+initializeToolPanels("dogecoin-tools-container", DOGECOIN_TOOLS);
+initializeToolPanels("ripple-tools-container", RIPPLE_TOOLS);
+
+/**
+ * TABLE ROW CLICK HANDLER - Show chain tools
+ */
+$(document).on("click", "#chain-info-table-body tbody tr", function () {
+  const chainId = $(this).data("chain-id");
+
+  // Find the corresponding content for this chain
+  const chain = CHAIN_CONFIGS.find((c) => c.id === chainId);
+  if (!chain) return;
+
+  // Hide chain selector
+  $("#chain-selector-container").hide();
+
+  // Show back button
+  $("#back-to-selector").show();
+
+  // Hide all blockchain content
+  $(".blockchain-content").removeClass("active");
+
+  // Show the selected chain's content
+  $(`#${chain.contentId}`).addClass("active");
+
+  // Scroll to top
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+/**
+ * BACK BUTTON CLICK HANDLER - Return to chain selector
+ */
+$(document).on("click", "#back-to-selector", function () {
+  // Hide all blockchain content
+  $(".blockchain-content").removeClass("active");
+
+  // Hide back button
+  $("#back-to-selector").hide();
+
+  // Show chain selector
+  $("#chain-selector-container").show();
+
+  // Scroll to top
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+/**
+ * EVENT LOG TOGGLE
+ */
+$("#eventLogToggle").on("click", function () {
+  $("#eventLog").toggleClass("active");
+});
+
+$("#clearEventLog").on("click", function (e) {
+  e.stopPropagation(); // Prevent triggering the toggle
+  $("#eventLog").html("");
+});
+
+/**
+ * KYC MODE FUNCTIONALITY
+ */
+
+// KYC Device Status Tracking
+let kycWallet: any = null;
+let kycConnected = false;
+
+// Initialize KYC path editor
+const kycPathEditor = new BIP39PathEditor("kyc-path-editor", "m/44'/60'/0'/0/0");
+
+// Update device status UI
+function updateKycDeviceStatus(connected: boolean, deviceInfo?: string) {
+  kycConnected = connected;
+  const $indicator = $("#kyc-status-indicator");
+  const $statusText = $("#kyc-status-text");
+
+  if (connected) {
+    $indicator.addClass("connected");
+    $statusText.text(`Connected: ${deviceInfo || "Device ready"}`);
+  } else {
+    $indicator.removeClass("connected");
+    $statusText.text("Not connected");
+  }
+}
+
+// Fetch and display address preview
+async function updateKycAddressPreview() {
+  if (!kycConnected || !kycWallet) {
+    $("#kyc-address-preview").hide();
+    return;
+  }
+
+  const selectedChain = $("input[name='kyc-chain']:checked").val() as string;
+  const addressNList = kycPathEditor.getAddressNList();
+
+  // Show loading state
+  $("#kyc-address-preview").show();
+  $("#kyc-address-preview-loading").show();
+  $("#kyc-address-preview-value").hide();
+  $("#kyc-copy-preview-address").hide();
+
+  try {
+    let address: string;
+
+    switch (selectedChain) {
+      case "ethereum":
+        if (!core.supportsETH(kycWallet)) {
+          console.warn("Wallet does not support Ethereum");
+          $("#kyc-address-preview").hide();
+          return;
+        }
+        address = await kycWallet.ethGetAddress({
+          addressNList,
+          showDisplay: false,
+        });
+        break;
+
+      case "bitcoin":
+        if (!core.supportsBTC(kycWallet)) {
+          console.warn("Wallet does not support Bitcoin");
+          $("#kyc-address-preview").hide();
+          return;
+        }
+        address = await kycWallet.btcGetAddress({
+          addressNList,
+          coin: "Bitcoin",
+          scriptType: core.BTCInputScriptType.SpendAddress,
+          showDisplay: false,
+        });
+        break;
+
+      case "cosmos":
+        if (!core.supportsCosmos(kycWallet)) {
+          console.warn("Wallet does not support Cosmos");
+          $("#kyc-address-preview").hide();
+          return;
+        }
+        address = await kycWallet.cosmosGetAddress({
+          addressNList,
+          showDisplay: false,
+        });
+        break;
+
+      default:
+        console.warn("Unknown chain selected:", selectedChain);
+        $("#kyc-address-preview").hide();
+        return;
+    }
+
+    // Hide loading, show address
+    $("#kyc-address-preview-loading").hide();
+    $("#kyc-address-preview-value").text(address).show();
+    $("#kyc-copy-preview-address").show();
+  } catch {
+    $("#kyc-address-preview-loading").hide();
+    $("#kyc-address-preview").hide();
+  }
+}
+
+// Set up path editor change handler
+kycPathEditor.onChange(async () => {
+  await updateKycAddressPreview();
+});
+
+// KYC Pair KeepKey
+$("#kyc-pair-keepkey").on("click", async function (e) {
+  e.preventDefault();
+  try {
+    kycWallet = await keepkeyAdapter.pairDevice(undefined, /*tryDebugLink=*/ true);
+    window["wallet"] = kycWallet;
+    wallet = kycWallet;
+    const deviceID = await kycWallet.transport.getDeviceID();
+    updateKycDeviceStatus(true, `KeepKey ${deviceID.substring(0, 8)}...`);
+    await updateKycAddressPreview();
+  } catch (error) {
+    console.error("Failed to pair KeepKey:", error);
+    alert("Failed to pair KeepKey. Please make sure it's connected.");
+  }
+});
+
+// KYC Pair Emulator
+$("#kyc-pair-emulator").on("click", async function (e) {
+  e.preventDefault();
+  try {
+    kycWallet = await kkemuAdapter.pairDevice("http://localhost:5000");
+    window["wallet"] = kycWallet;
+    wallet = kycWallet;
+    const deviceID = await kycWallet.transport.getDeviceID();
+    updateKycDeviceStatus(true, `Emulator ${deviceID.substring(0, 8)}...`);
+    await updateKycAddressPreview();
+  } catch (error) {
+    console.error("Failed to pair emulator:", error);
+    alert("Failed to pair emulator. Make sure it's running on localhost:5000");
+  }
+});
+
+// KYC Chain Selection
+$(".chain-option").on("click", async function () {
+  $(".chain-option").removeClass("selected");
+  $(this).addClass("selected");
+  $(this).find("input[type='radio']").prop("checked", true);
+
+  // Update path editor based on chain selection
+  const chain = $(this).find("input[type='radio']").val() as string;
+  switch (chain) {
+    case "ethereum":
+      kycPathEditor.setPath("m/44'/60'/0'/0/0");
+      break;
+    case "bitcoin":
+      kycPathEditor.setPath("m/44'/0'/0'/0/0");
+      break;
+    case "cosmos":
+      kycPathEditor.setPath("m/44'/118'/0'/0/0");
+      break;
+  }
+
+  // Update address preview for new chain
+  await updateKycAddressPreview();
+});
+
+// KYC Sign Message Button
+$("#kyc-sign-button").on("click", async function (e) {
+  e.preventDefault();
+
+  if (!kycConnected || !kycWallet) {
+    alert("Please connect a device first (Step 1)");
+    return;
+  }
+
+  const message = $("#kyc-message-input").val() as string;
+  if (!message || message.trim() === "") {
+    alert("Please enter a message to sign (Step 3)");
+    return;
+  }
+
+  const selectedChain = $("input[name='kyc-chain']:checked").val() as string;
+  const addressNList = kycPathEditor.getAddressNList();
+  const usedPath = kycPathEditor.getPath();
+
+  try {
+    let result: any;
+    let address: string;
+    let signature: string;
+
+    switch (selectedChain) {
+      case "ethereum": {
+        if (!core.supportsETH(kycWallet)) {
+          alert("This wallet does not support Ethereum");
+          return;
+        }
+        // Convert message to hex for Ethereum
+        const messageHex = "0x" + Buffer.from(message, "utf8").toString("hex");
+        result = await kycWallet.ethSignMessage({
+          addressNList,
+          message: messageHex,
+        });
+        address = result.address;
+        signature = result.signature;
+        break;
+      }
+
+      case "bitcoin":
+        if (!core.supportsBTC(kycWallet)) {
+          alert("This wallet does not support Bitcoin");
+          return;
+        }
+        result = await kycWallet.btcSignMessage({
+          addressNList,
+          coin: "Bitcoin",
+          scriptType: core.BTCInputScriptType.SpendAddress,
+          message: message,
+        });
+        address = result.address;
+        signature = result.signature;
+        break;
+
+      case "cosmos": {
+        if (!core.supportsCosmos(kycWallet)) {
+          alert("This wallet does not support Cosmos");
+          return;
+        }
+        result = await kycWallet.cosmosSignAmino({
+          addressNList,
+          chain_id: "cosmoshub-4",
+          account_number: "0",
+          sequence: "0",
+          tx: {
+            msg: [
+              {
+                type: "sign/MsgSignData",
+                value: {
+                  signer: "",
+                  data: Buffer.from(message, "utf8").toString("base64"),
+                },
+              },
+            ],
+            fee: { amount: [], gas: "0" },
+            signatures: null,
+            memo: "",
+          },
+        });
+        // For Cosmos, we need to get the address separately
+        const cosmosAddress = await kycWallet.cosmosGetAddress({
+          addressNList,
+          showDisplay: false,
+        });
+        address = cosmosAddress;
+        signature = result.signature || result.serialized;
+        break;
+      }
+
+      default:
+        alert("Unknown chain selected");
+        return;
+    }
+
+    // Display results
+    $("#kyc-signature-value").text(signature);
+    $("#kyc-address-value").text(address);
+    $("#kyc-path-value").text(usedPath);
+    $("#kyc-result").show();
+  } catch (error) {
+    console.error("Sign message error:", error);
+    alert(`Failed to sign message: ${error.message || error}`);
+  }
+});
+
+// Copy Button Handlers
+$("#kyc-copy-signature").on("click", function (e) {
+  e.preventDefault();
+  const signature = $("#kyc-signature-value").text();
+  navigator.clipboard.writeText(signature).then(() => {
+    const originalText = $(this).text();
+    $(this).text("Copied!");
+    setTimeout(() => {
+      $(this).text(originalText);
+    }, 2000);
+  });
+});
+
+$("#kyc-copy-address").on("click", function (e) {
+  e.preventDefault();
+  const address = $("#kyc-address-value").text();
+  navigator.clipboard.writeText(address).then(() => {
+    const originalText = $(this).text();
+    $(this).text("Copied!");
+    setTimeout(() => {
+      $(this).text(originalText);
+    }, 2000);
+  });
+});
+
+$("#kyc-copy-preview-address").on("click", function (e) {
+  e.preventDefault();
+  const address = $("#kyc-address-preview-value").text();
+  navigator.clipboard.writeText(address).then(() => {
+    const originalText = $(this).text();
+    $(this).text("Copied!");
+    setTimeout(() => {
+      $(this).text(originalText);
+    }, 2000);
+  });
+});
+
+// Download Signature Button
+$("#kyc-download-signature").on("click", function (e) {
+  e.preventDefault();
+  const signature = $("#kyc-signature-value").text();
+  const address = $("#kyc-address-value").text();
+  const path = $("#kyc-path-value").text();
+  const message = $("#kyc-message-input").val() as string;
+  const chain = $("input[name='kyc-chain']:checked").val() as string;
+
+  const content = JSON.stringify(
+    {
+      chain,
+      message,
+      address,
+      path,
+      signature,
+      timestamp: new Date().toISOString(),
+    },
+    null,
+    2
+  );
+
+  const blob = new Blob([content], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `keepkey-signature-${Date.now()}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+});
+
+const $yes = $("#yes");
+const $no = $("#no");
+const $cancel = $("#cancel");
+
+$yes.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) return;
+
+  if (!core.supportsDebugLink(wallet)) return;
+
+  await wallet.pressYes();
+});
+
+$no.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) return;
+
+  if (!core.supportsDebugLink(wallet)) return;
+
+  await wallet.pressNo();
+});
+
+$cancel.on("click", async (e) => {
+  e.preventDefault();
+
+  if (!wallet) return;
+
+  await wallet.cancel();
+});
+
+const $getVendor = $("#getVendor");
+const $getModel = $("#getModel");
+const $getDeviceID = $("#getDeviceID");
+const $getFirmware = $("#getFirmware");
+const $getLabel = $("#getLabel");
+const $getXpubs = $(".getXpubs");
+const $xpubResults = $(".xpubResults");
+const $doPing = $("#doPing");
+const $doWipe = $("#doWipe");
+const $doLoadDevice = $("#doLoadDevice");
+const $doDisconnect = $("#doDisconnect");
+const $doClearSession = $("#doClearSession");
+const $manageResults = $("#manageResults");
+
+$getVendor.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  const vendor = await wallet.getVendor();
+  $manageResults.val(vendor);
+});
+
+$getModel.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  const model = await wallet.getModel();
+  $manageResults.val(model);
+});
+
+$getDeviceID.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  const deviceID = await wallet.getDeviceID();
+  $manageResults.val(deviceID);
+});
+
+$getFirmware.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  const firmware = await wallet.getFirmwareVersion();
+  $manageResults.val(firmware);
+});
+
+$getLabel.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  const label = await wallet.getLabel();
+  $manageResults.val(label);
+});
+
+$getXpubs.each(function () {
+  $(this).on("click", async (e) => {
+    const {
+      groups: { coin },
+    } = $(this).attr("class").match("coin-(?<coin>.+)");
+    e.preventDefault();
+
+    if (!wallet) {
+      $manageResults.val("No wallet?");
+      return;
+    }
+
+    // Get Ethereum path
+    const { hardenedPath } = wallet.ethGetAccountPaths({
+      coin: "Ethereum",
+      accountIdx: 0,
+    })[0];
+
+    const btcGetPublicKeysInput = [
+      {
+        coin: "Bitcoin",
+        addressNList: [2147483732, 2147483648, 2147483648],
+        curve: "secp256k1",
+        scriptType: core.BTCInputScriptType.SpendWitness,
+      },
+      {
+        coin: "Bitcoin",
+        addressNList: [2147483697, 2147483648, 2147483648],
+        curve: "secp256k1",
+        scriptType: core.BTCInputScriptType.SpendP2SHWitness,
+      },
+      {
+        coin: "Bitcoin",
+        addressNList: [2147483692, 2147483648, 2147483648],
+        curve: "secp256k1",
+        scriptType: core.BTCInputScriptType.SpendAddress,
+      },
+    ];
+    const bchGetPublicKeysInput = [
+      {
+        addressNList: [0x80000000 + 44, 0x80000000 + 145, 0x80000000 + 0],
+        curve: "secp256k1",
+        showDisplay: true,
+        coin: "BitcoinCash",
+        scriptType: core.BTCInputScriptType.SpendAddress,
+      },
+    ];
+    const ltcGetPublicKeysInput = [
+      // SegwitNative
+      {
+        addressNList: [2147483732, 2147483650, 2147483648],
+        curve: "secp256k1",
+        showDisplay: true,
+        coin: "Litecoin",
+        scriptType: core.BTCInputScriptType.SpendWitness,
+      },
+      // SegwitP2sh
+      {
+        addressNList: [2147483697, 2147483650, 2147483648],
+        curve: "secp256k1",
+        showDisplay: true,
+        coin: "Litecoin",
+        scriptType: core.BTCInputScriptType.SpendP2SHWitness,
+      },
+      // P2Pksh
+      {
+        addressNList: [2147483692, 2147483650, 2147483648],
+        curve: "secp256k1",
+        showDisplay: true,
+        coin: "Litecoin",
+        scriptType: core.BTCInputScriptType.SpendAddress,
+      },
+    ];
+    const dogeGetPublicKeysInput = [
+      {
+        addressNList: [0x80000000 + 44, 0x80000000 + 3, 0x80000000 + 0],
+        curve: "secp256k1",
+        showDisplay: true,
+        coin: "Dogecoin",
+        scriptType: core.BTCInputScriptType.SpendAddress,
+      },
+    ];
+    const hardenedPathGetPublicKeysInput = [
+      {
+        addressNList: hardenedPath,
+        curve: "secp256k1",
+        showDisplay: true,
+        coin: "Ethereum",
+      },
+    ];
+
+    const getAllPublicKeysInput = [
+      ...btcGetPublicKeysInput,
+      ...ltcGetPublicKeysInput,
+      ...bchGetPublicKeysInput,
+      ...dogeGetPublicKeysInput,
+      ...hardenedPathGetPublicKeysInput,
+    ];
+
+    const getPublicKeysInput =
+      coin === "all"
+        ? getAllPublicKeysInput
+        : getAllPublicKeysInput.filter((input) => input.coin.replace(/\s/g, "") === coin);
+    const result = await wallet.getPublicKeys(getPublicKeysInput);
+
+    // Populate either the "Manage" or xpub section input with the results
+    (coin === "all" ? $manageResults : $xpubResults).val(JSON.stringify(result));
+  });
+});
+
+$doPing.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  const result = await wallet.ping({ msg: "Hello World", button: true });
+  $manageResults.val(result.msg);
+});
+
+$doWipe.on("click", (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  wallet.wipe();
+});
+
+$doLoadDevice.on("click", (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  wallet.loadDevice({
+    mnemonic: /*trezor test seed:*/ "alcohol woman abuse must during monitor noble actual mixed trade anger aisle",
+  });
+});
+
+$doDisconnect.on("click", (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  wallet.disconnect().then(() => $manageResults.val("Disconnected"));
+});
+
+$doClearSession.on("click", (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $manageResults.val("No wallet?");
+    return;
+  }
+  wallet.clearSession().then(() => $manageResults.val("Session Cleared"));
+});
+
+/*
+ * Ripple
+ */
+const $rippleAddr = $("#rippleAddr");
+const $rippleTx = $("#rippleTx");
+const $rippleResults = $("#rippleResults");
+
+$rippleAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $rippleResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsRipple(wallet)) {
+    const { addressNList } = wallet.rippleGetAccountPaths({ accountIdx: 0 })[0];
+    const result = await wallet.rippleGetAddress({
+      addressNList,
+      showDisplay: true,
+    });
+    $rippleResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    $rippleResults.val(label + " does not support Ripple");
+  }
+});
+
+$rippleTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $rippleResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsRipple(wallet)) {
+    const res = await wallet.rippleSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/144'/0'/0/0`),
+      tx: rippleTxJson,
+      flags: undefined,
+      sequence: "3",
+      lastLedgerSequence: "0",
+      payment: {
+        amount: "47000",
+        destination: "rEpwmtmvx8gkMhX5NLdU3vutQt7dor4MZm",
+        destinationTag: "1234567890",
+      },
+    });
+    $rippleResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $rippleResults.val(label + " does not support Ripple");
+  }
+});
+
+/*
+ * Eos
+ */
+const $eosAddr = $("#eosAddr");
+const $eosTx = $("#eosTx");
+const $eosResults = $("#eosResults");
+
+$eosAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $eosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsEos(wallet)) {
+    const { addressNList } = wallet.eosGetAccountPaths({ accountIdx: 0 })[0];
+    let result = await wallet.eosGetPublicKey({
+      addressNList,
+      showDisplay: false,
+    });
+    result = await wallet.eosGetPublicKey({
+      addressNList,
+      showDisplay: true,
+      kind: 0,
+    });
+    $eosResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    $eosResults.val(label + " does not support Eos");
+  }
+});
+
+$eosTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $eosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsEos(wallet)) {
+    const unsigned_main = {
+      expiration: "2020-04-30T22:00:00.000",
+      ref_block_num: 54661,
+      ref_block_prefix: 2118672142,
+      max_net_usage_words: 0,
+      max_cpu_usage_ms: 0,
+      delay_sec: 0,
+      context_free_actions: [],
+      actions: [
+        {
+          account: "eosio.token",
+          name: "transfer",
+          authorization: [
+            {
+              actor: "xhackmebrosx",
+              permission: "active",
+            },
+          ],
+          data: {
+            from: "xhackmebrosx",
+            to: "xhighlanderx",
+            quantity: "0.0001 EOS",
+            memo: "testmemo",
+          },
+        },
+      ],
+    };
+
+    const chainid_main = "aca376f206b8fc25a6ed44dbdc66547c36c6c33e3a119ffbeaef943642f0e906";
+    const res = await wallet.eosSignTx({
+      addressNList: core.bip32ToAddressNList("m/44'/194'/0'/0/0"),
+      chain_id: chainid_main,
+      tx: unsigned_main,
+    });
+
+    console.info(res);
+    console.info("sigV = %d", res.signatureV);
+    console.info("sigR = %s", core.toHexString(res.signatureR));
+    console.info("sigS = %s", core.toHexString(res.signatureS));
+    console.info("hash = %s", core.toHexString(res.hash));
+    console.info("EosFormatSig = %s", res.eosFormSig);
+    console.info(
+      "EosFormReSig = SIG_K1_Jxa7NRL1hj4Q9wqufaSZa7oAXQQnRxSuAeFSwx6EzHnzPVeB5y6qQge16WCYa3Xod1mDWZv3MnEEPFeK3bEf3iN6es1iVy"
+    );
+
+    $eosResults.val(res.eosFormSig);
+  } else {
+    const label = await wallet.getLabel();
+    $eosResults.val(label + " does not support Eos");
+  }
+});
+
+/*
+ * Fio
+ */
+const $fioAddr = $("#fioAddr");
+const $fioTx = $("#fioTx");
+const $fioResults = $("#fioResults");
+
+$fioAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $fioResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsFio(wallet)) {
+    const { addressNList } = wallet.fioGetAccountPaths({ accountIdx: 0 })[0];
+    let result = await wallet.fioGetAddress({
+      addressNList,
+      showDisplay: false,
+    });
+    result = await wallet.fioGetAddress({
+      addressNList,
+      showDisplay: true,
+    });
+    $fioResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    $fioResults.val(label + " does not support ");
+  }
+});
+
+$fioTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $fioResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsFio(wallet)) {
+    const unsigned_main = {
+      expiration: "2020-04-30T22:00:00.000",
+      ref_block_num: 54661,
+      ref_block_prefix: 2118672142,
+      max_net_usage_words: 0,
+      max_cpu_usage_ms: 0,
+      delay_sec: 0,
+      context_free_actions: [],
+      actions: [],
+    };
+
+    const chainid_main = "aca376f206b8fc25a6ed44dbdc66547c36c6c33e3a119ffbeaef943642f0e906";
+    const res = await wallet.fioSignTx({
+      addressNList: core.bip32ToAddressNList("m/44'/194'/0'/0/0"),
+      chain_id: chainid_main,
+      tx: unsigned_main,
+    });
+
+    console.info(res);
+    console.info("signature = %d", res.signature);
+    console.info("serialized = %s", res.serialized);
+
+    $fioResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $fioResults.val(label + " does not support Fio");
+  }
+});
+
+/*
+ * Cosmos
+ */
+const $cosmosAddr = $("#cosmosAddr");
+const $cosmosTx = $("#cosmosTx");
+const $cosmosDelegate = $("#cosmosDelegate");
+const $cosmosUndelegate = $("#cosmosUndelegate");
+const $cosmosRedelegate = $("#cosmosRedelegate");
+const $cosmosRewards = $("#cosmosRewards");
+const $cosmosIBCTransfer = $("#cosmosIBCTransfer");
+
+const $cosmosResults = $("#cosmosResults");
+
+$cosmosAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $cosmosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsCosmos(wallet)) {
+    const { addressNList } = wallet.cosmosGetAccountPaths({ accountIdx: 0 })[0];
+    const result = await wallet.cosmosGetAddress({
+      addressNList,
+      showDisplay: false,
+    });
+    await wallet.cosmosGetAddress({
+      addressNList,
+      showDisplay: true,
+    });
+    $cosmosResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    $cosmosResults.val(label + " does not support Cosmos");
+  }
+});
+
+$cosmosTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $cosmosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsCosmos(wallet)) {
+    const unsigned: core.Cosmos.StdTx = cosmosTransferTx;
+
+    const res = await wallet.cosmosSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: "cosmoshub-4",
+      account_number: "16359",
+      sequence: "17",
+      tx: unsigned,
+    });
+    $cosmosResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $cosmosResults.val(label + " does not support Cosmos");
+  }
+});
+
+$cosmosDelegate.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $cosmosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsCosmos(wallet)) {
+    const unsigned: core.Cosmos.StdTx = cosmosDelegateTx;
+
+    const res = await wallet.cosmosSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: "cosmoshub-4",
+      account_number: "16359",
+      sequence: "18",
+      tx: unsigned,
+    });
+    $cosmosResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $cosmosResults.val(label + " does not support Cosmos");
+  }
+});
+
+$cosmosUndelegate.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $cosmosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsCosmos(wallet)) {
+    const unsigned: core.Cosmos.StdTx = cosmosUndelegateTx;
+
+    const res = await wallet.cosmosSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: "cosmoshub-4",
+      account_number: "16359",
+      sequence: "20",
+      tx: unsigned,
+    });
+    $cosmosResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $cosmosResults.val(label + " does not support Cosmos");
+  }
+});
+
+$cosmosRedelegate.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $cosmosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsCosmos(wallet)) {
+    const unsigned: core.Cosmos.StdTx = cosmosRedelegateTx;
+
+    const res = await wallet.cosmosSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: "cosmoshub-4",
+      account_number: "16359",
+      sequence: "19",
+      tx: unsigned,
+    });
+    $cosmosResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $cosmosResults.val(label + " does not support Cosmos");
+  }
+});
+
+$cosmosRewards.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $cosmosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsCosmos(wallet)) {
+    const unsigned: core.Cosmos.StdTx = cosmosRewardsTx;
+
+    const res = await wallet.cosmosSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: "cosmoshub-4",
+      account_number: "16359",
+      sequence: "19",
+      tx: unsigned,
+    });
+    $cosmosResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $cosmosResults.val(label + " does not support Cosmos");
+  }
+});
+
+$cosmosIBCTransfer.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $cosmosResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsCosmos(wallet)) {
+    const unsigned: core.Cosmos.StdTx = cosmosIBCTransferTx;
+
+    const res = await wallet.cosmosSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: "cosmoshub-4",
+      account_number: "16359",
+      sequence: "27",
+      tx: unsigned,
+    });
+    $cosmosResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $cosmosResults.val(label + " does not support Cosmos");
+  }
+});
+/*
+ * MAYAChain
+ */
+const $mayachainAddr = $("#mayachainAddr");
+const $mayachainTx = $("#mayachainTx");
+const $mayachainNativeResults = $("#mayachainNativeResults");
+
+$mayachainAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $mayachainNativeResults.val("No wallet?");
+    return;
+  }
+  // eslint-disable-next-line no-console
+  console.log(core);
+
+  const { addressNList } = wallet.mayachainGetAccountPaths({ accountIdx: 0 })[0];
+  const result = await wallet.mayachainGetAddress({
+    addressNList,
+    showDisplay: false,
+  });
+  await wallet.mayachainGetAddress({
+    addressNList,
+    showDisplay: true,
+  });
+  $mayachainNativeResults.val(result);
+});
+
+$mayachainTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $mayachainNativeResults.val("No wallet?");
+    return;
+  }
+
+  // eslint-disable-next-line no-console
+  console.log("mayachainUnsignedTx: ", mayachainUnsignedTx);
+  const res = await wallet.mayachainSignTx({
+    addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+    chain_id: "mayachain-mainnet-v1",
+    account_number: "6359",
+    sequence: "15",
+    tx: mayachainUnsignedTx,
+  });
+  $mayachainNativeResults.val(JSON.stringify(res));
+});
+/*
+ * THORChain
+ */
+const $thorchainAddr = $("#thorchainAddr");
+const $thorchainTx = $("#thorchainTx");
+const $thorchainNativeResults = $("#thorchainNativeResults");
+const $thorchainSignSwap = $("#thorchainSignSwap");
+const $thorchainSourceChain = $("#thorchainSourceChain");
+const $thorchainDestChain = $("#thorchainDestChain");
+const $thorchainDestAddress = $("#thorchainDestAddress");
+const $thorchainAmount = $("#thorchainAmount");
+const $thorchainSwapResults = $("#thorchainSwapResults");
+
+const $thorchainSignAddLiquidity = $("#thorchainSignAddLiquidity");
+const $thorchainLiquidityAsset = $("#thorchainLiquidityAsset");
+const $thorchainLiquidityAmount = $("#thorchainLiquidityAmount");
+const $thorchainLiquidityPoolAddress = $("#thorchainLiquidityPoolAddress");
+const $thorchainAddLiquidityResults = $("#thorchainAddLiquidityResults");
+
+const $thorchainArkeoBondProvider = $("#thorchainArkeoBondProvider");
+const $thorchainArkeoModProvider = $("#thorchainArkeoModProvider");
+const $thorchainArkeoOpenContract = $("#thorchainArkeoOpenContract");
+const $thorchainArkeoCloseContract = $("#thorchainArkeoCloseContract");
+const $thorchainArkeoClaimContractIncome = $("#thorchainArkeoClaimContractIncome");
+const $thorchainArkeoClaimEth = $("#thorchainArkeoClaimEth");
+const $thorchainArkeoClaimArkeo = $("#thorchainArkeoClaimArkeo");
+const $thorchainArkeoTransferClaim = $("#thorchainArkeoTransferClaim");
+const $thorchainArkeoAddClaim = $("#thorchainArkeoAddClaim");
+const $thorchainArkeoResults = $("#thorchainArkeoResults");
+
+$thorchainAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainNativeResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const { addressNList } = wallet.thorchainGetAccountPaths({ accountIdx: 0 })[0];
+    const result = await wallet.thorchainGetAddress({
+      addressNList,
+      showDisplay: false,
+    });
+    await wallet.thorchainGetAddress({
+      addressNList,
+      showDisplay: true,
+    });
+    $thorchainNativeResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainNativeResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainNativeResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: thorchainUnsignedTx,
+    });
+    $thorchainNativeResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainNativeResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainSignSwap.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainSwapResults.val("No wallet?");
+    return;
+  }
+  if (!$thorchainDestAddress.val().match(/^[a-z0-9]+$/i) && $thorchainDestAddress.val() != "") {
+    console.info($thorchainDestAddress.val());
+    $thorchainSwapResults.val("Invalid destination address");
+    return;
+  }
+  if (!$thorchainAmount.val().match(/^\d*\.?\d*$/) && $thorchainAmount.val() != "") {
+    $thorchainSwapResults.val("Amount is not a number");
+    return;
+  }
+  const routerContractAddress = "0x0000000000000000000000000000000000000000";
+  const vaultAddress = "0x0000000000000000000000000000000000000000";
+  let tx = {};
+  const memo = `SWAP:${$thorchainDestChain.val()}:${$thorchainDestAddress.val()}:${$thorchainAmount.val()}`;
+  switch ($thorchainSourceChain.val()) {
+    case "BTC.BTC":
+      tx = thorchainBitcoinBaseTx;
+
+      if (core.supportsBTC(wallet)) {
+        const txid = "b3002cd9c033f4f3c2ee5a374673d7698b13c7f3525c1ae49a00d2e28e8678ea";
+        const hex =
+          "010000000181f605ead676d8182975c16e7191c21d833972dd0ed50583ce4628254d28b6a3010000008a47304402207f3220930276204c83b1740bae1da18e5a3fa2acad34944ecdc3b361b419e3520220598381bdf8273126e11460a8c720afdbb679233123d2d4e94561f75e9b280ce30141045da61d81456b6d787d576dce817a2d61d7f8cb4623ee669cbe711b0bcff327a3797e3da53a2b4e3e210535076c087c8fb98aef60e42dfeea8388435fc99dca43ffffffff0250ec0e00000000001976a914f7b9e0239571434f0ccfdba6f772a6d23f2cfb1388ac10270000000000001976a9149c9d21f47382762df3ad81391ee0964b28dd951788ac00000000";
+
+        const inputs = [
+          {
+            addressNList: [0x80000000 + 44, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+            scriptType: core.BTCInputScriptType.SpendAddress,
+            amount: String(10000),
+            vout: 1,
+            txid: txid,
+            tx: btcTxJson,
+            hex,
+          },
+        ];
+
+        const outputs = [
+          {
+            address: "bc1q6m9u2qsu8mh8y7v8rr2ywavtj8g5arzlyhcej7",
+            addressType: core.BTCOutputAddressType.Spend,
+            opReturnData: Buffer.from(memo, "utf-8"),
+            amount: String(0),
+            isChange: false,
+          },
+        ];
+
+        const res = await wallet.btcSignTx({
+          coin: "Bitcoin",
+          inputs: inputs,
+          outputs: outputs,
+          version: 1,
+          locktime: 0,
+          opReturnData: memo,
+        });
+
+        $thorchainSwapResults.val(res.serializedTx);
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainSwapResults.val(label + " does not support BTC");
+      }
+      break;
+    case "ETH.ETH":
+      if (core.supportsETH(wallet)) {
+        const web3 = new Web3();
+        console.info(thorchainRouterAbi[0]);
+        const routerContract = new web3.eth.Contract(thorchainRouterAbi, routerContractAddress);
+        tx = thorchainEthereumBaseTx;
+        tx["addressNList"] = core.bip32ToAddressNList("m/44'/60'/0'/0/0");
+        tx["data"] = routerContract.methods
+          .deposit(vaultAddress, "0x0000000000000000000000000000000000000000", 0, memo)
+          .encodeABI();
+        const res = await wallet.ethSignTx(tx as any);
+        $thorchainSwapResults.val(JSON.stringify(res));
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainSwapResults.val(label + " does not support ETH");
+      }
+      break;
+    case "THOR.RUNE":
+      if (core.supportsThorchain(wallet)) {
+        tx = thorchainUnsignedTx;
+        tx["memo"] = memo;
+        console.info(tx);
+        const res = await wallet.thorchainSignTx({
+          addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+          chain_id: "thorchain",
+          account_number: "24250",
+          sequence: "3",
+          tx: tx as any,
+        });
+        $thorchainSwapResults.val(JSON.stringify(res));
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainSwapResults.val(label + " does not support Cosmos");
+      }
+      break;
+    case "ETH.USDT-0xdac17f958d2ee523a2206206994597c13d831ec7":
+      if (core.supportsETH(wallet)) {
+        tx = thorchainEthereumBaseTx;
+        tx["addressNList"] = core.bip32ToAddressNList("m/44'/60'/0'/0/0");
+        tx["data"] = "0x";
+        const res = await wallet.ethSignTx(tx as any);
+        $thorchainSwapResults.val(JSON.stringify(res));
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainSwapResults.val(label + " does not support ETH");
+      }
+      break;
+    default:
+      console.info("Base coin is Unknown.");
+      console.info("val:", $thorchainSourceChain.val());
+      $thorchainSwapResults.val("Invalid source chain");
+      return;
+  }
+  // $thorchainSwapResults.val(memo);
+  //let res = await wallet.thorchainSignTx();
+});
+
+$thorchainSignAddLiquidity.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainAddLiquidityResults.val("No wallet?");
+    return;
+  }
+  if (!$thorchainDestAddress.val().match(/^[a-z0-9]+$/i) && $thorchainDestAddress.val() != "") {
+    console.info($thorchainDestAddress.val());
+    $thorchainAddLiquidityResults.val("Invalid destination address");
+    return;
+  }
+  if (!$thorchainAmount.val().match(/^\d*\.?\d*$/) && $thorchainAmount.val() != "") {
+    $thorchainAddLiquidityResults.val("Amount is not a number");
+    return;
+  }
+  const routerContractAddress = "0x0000000000000000000000000000000000000000";
+  const vaultAddress = "0x0000000000000000000000000000000000000000";
+  let tx = {};
+  const memo = `ADD:${$thorchainLiquidityAsset.val()}:${$thorchainLiquidityPoolAddress.val()}}`;
+  switch ($thorchainLiquidityAsset.val()) {
+    case "BTC.BTC":
+      tx = thorchainBitcoinBaseTx;
+
+      if (core.supportsBTC(wallet)) {
+        const txid = "b3002cd9c033f4f3c2ee5a374673d7698b13c7f3525c1ae49a00d2e28e8678ea";
+        const hex =
+          "010000000181f605ead676d8182975c16e7191c21d833972dd0ed50583ce4628254d28b6a3010000008a47304402207f3220930276204c83b1740bae1da18e5a3fa2acad34944ecdc3b361b419e3520220598381bdf8273126e11460a8c720afdbb679233123d2d4e94561f75e9b280ce30141045da61d81456b6d787d576dce817a2d61d7f8cb4623ee669cbe711b0bcff327a3797e3da53a2b4e3e210535076c087c8fb98aef60e42dfeea8388435fc99dca43ffffffff0250ec0e00000000001976a914f7b9e0239571434f0ccfdba6f772a6d23f2cfb1388ac10270000000000001976a9149c9d21f47382762df3ad81391ee0964b28dd951788ac00000000";
+
+        const inputs = [
+          {
+            addressNList: [0x80000000 + 44, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+            scriptType: core.BTCInputScriptType.SpendAddress,
+            amount: String(10000),
+            vout: 1,
+            txid: txid,
+            tx: btcTxJson,
+            hex,
+          },
+        ];
+
+        const outputs = [
+          {
+            addressType: core.BTCOutputAddressType.Spend,
+            opReturnData: Buffer.from(memo, "utf-8"),
+            amount: $thorchainLiquidityAmount.val(),
+            isChange: false,
+          },
+        ];
+
+        const res = await wallet.btcSignTx({
+          coin: "Bitcoin",
+          inputs: inputs,
+          outputs: outputs,
+          version: 1,
+          locktime: 0,
+        });
+
+        $thorchainAddLiquidityResults.val(res.serializedTx);
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainAddLiquidityResults.val(label + " does not support BTC");
+      }
+      break;
+    case "ETH.ETH":
+      if (core.supportsETH(wallet)) {
+        const web3 = new Web3();
+        console.info(thorchainRouterAbi[0]);
+        const routerContract = new web3.eth.Contract(thorchainRouterAbi, routerContractAddress);
+        tx = thorchainEthereumBaseTx;
+        tx["value"] = "0x" + $thorchainLiquidityAmount.val().toString(16);
+        tx["addressNList"] = core.bip32ToAddressNList("m/44'/60'/0'/0/0");
+        tx["data"] = routerContract.methods
+          .deposit(vaultAddress, "0x0000000000000000000000000000000000000000", 0, memo)
+          .encodeABI();
+        console.info(tx);
+        const res = await wallet.ethSignTx(tx as any);
+        $thorchainAddLiquidityResults.val(JSON.stringify(res));
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainAddLiquidityResults.val(label + " does not support ETH");
+      }
+      break;
+    case "THOR.RUNE":
+      if (core.supportsThorchain(wallet)) {
+        tx = thorchainUnsignedTx;
+        tx["memo"] = memo;
+        tx["msgs"]["outputs"][0] = {
+          address: $thorchainLiquidityPoolAddress.val(),
+          coins: [{ amount: $thorchainLiquidityAmount.val(), denom: "RUNE" }],
+        };
+        console.info(tx);
+        const res = await wallet.thorchainSignTx({
+          addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+          chain_id: "thorchain",
+          account_number: "24250",
+          sequence: "3",
+          tx: tx as any,
+        });
+        $thorchainAddLiquidityResults.val(JSON.stringify(res));
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainAddLiquidityResults.val(label + " does not support Cosmos");
+      }
+      break;
+    case "ETH.USDT-0xdac17f958d2ee523a2206206994597c13d831ec7":
+      if (core.supportsETH(wallet)) {
+        tx = thorchainEthereumBaseTx;
+        tx["addressNList"] = core.bip32ToAddressNList("m/44'/60'/0'/0/0");
+        tx["data"] = "0x";
+        tx["to"] = $thorchainLiquidityPoolAddress.val();
+        tx["value"] = $thorchainLiquidityAmount.val();
+        const res = await wallet.ethSignTx(tx as any);
+        $thorchainAddLiquidityResults.val(JSON.stringify(res));
+      } else {
+        const label = await wallet.getLabel();
+        $thorchainAddLiquidityResults.val(label + " does not support ETH");
+      }
+      break;
+    default:
+      console.info("Base coin is Unknown.");
+      console.info("val:", $thorchainSourceChain.val());
+      $thorchainAddLiquidityResults.val("Invalid source chain");
+      return;
+  }
+});
+
+$thorchainArkeoBondProvider.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainNativeResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoBondProviderTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoModProvider.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoModProviderTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoOpenContract.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoOpenContractTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoCloseContract.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoCloseContractTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoClaimContractIncome.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoClaimContractIncomeTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoClaimEth.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoClaimEthTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoClaimArkeo.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoClaimArkeoTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoTransferClaim.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoTransferClaimTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+$thorchainArkeoAddClaim.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $thorchainArkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsThorchain(wallet)) {
+    const res = await wallet.thorchainSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/931'/0'/0/0`),
+      chain_id: "thorchain",
+      account_number: "24250",
+      sequence: "3",
+      tx: arkeoAddClaimTx,
+    });
+    $thorchainArkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $thorchainArkeoResults.val(label + " does not support THORChain");
+  }
+});
+
+/*
+ * Osmosis
+ */
+const $osmosisAddress = $("#osmosisAddress");
+const $osmosisSend = $("#osmosisSend");
+const $osmosisDelegate = $("#osmosisDelegate");
+const $osmosisUndelegate = $("#osmosisUndelegate");
+const $osmosisRedelegate = $("#osmosisRedelegate");
+const $osmosisRewards = $("#osmosisRewards");
+const $osmosisLPAdd = $("#osmosisLPAdd");
+const $osmosisLPRemove = $("#osmosisLPRemove");
+const $osmosisIBCTransfer = $("#osmosisIBCTransfer");
+const $osmosisSwap = $("#osmosisSwap");
+
+const $osmosisResults = $("#osmosisResults");
+
+$osmosisAddress.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const { addressNList } = wallet.osmosisGetAccountPaths({ accountIdx: 0 })[0];
+    const result = await wallet.osmosisGetAddress({
+      addressNList,
+      showDisplay: false,
+    });
+    await wallet.osmosisGetAddress({
+      addressNList,
+      showDisplay: true,
+    });
+    $osmosisResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisSend.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisSendTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisDelegate.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisDelegateTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisUndelegate.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisUndelegateTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisRedelegate.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisRedelegateTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisRewards.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisRewardsTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisLPAdd.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisLPAddTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisLPRemove.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisLPRemoveTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisIBCTransfer.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisIBCTransferTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisSwap.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisSwapTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+/*
+ * Arkeo
+ */
+const $arkeoGetAddress = $("#arkeoGetAddress");
+const $arkeoBondProvider = $("#arkeoBondProvider");
+const $arkeoModProvider = $("#arkeoModProvider");
+const $arkeoOpenContract = $("#arkeoOpenContract");
+const $arkeoCloseContract = $("#arkeoCloseContract");
+const $arkeoClaimContractIncome = $("#arkeoClaimContractIncome");
+const $arkeoClaimETH = $("#arkeoClaimETH");
+const $arkeoClaimArkeo = $("#arkeoClaimArkeo");
+const $arkeoTransferClaim = $("#arkeoTransferClaim");
+const $arkeoAddClaim = $("#arkeoAddClaim");
+
+const $arkeoResults = $("#arkeoResults");
+
+$arkeoGetAddress.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const { addressNList } = wallet.arkeoGetAccountPaths({ accountIdx: 0 })[0];
+    const result = await wallet.arkeoGetAddress({
+      addressNList,
+      showDisplay: false,
+    });
+    await wallet.arkeoGetAddress({
+      addressNList,
+      showDisplay: true,
+    });
+    $arkeoResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoBondProvider.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoBondProviderTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoModProvider.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoModProviderTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoOpenContract.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoOpenContractTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoCloseContract.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoCloseContractTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoClaimContractIncome.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoClaimContractIncomeTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoClaimETH.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoClaimEthTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoClaimArkeo.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoClaimArkeoTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoTransferClaim.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoTransferClaimTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$arkeoAddClaim.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $arkeoResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsArkeo(wallet)) {
+    const unsigned: core.Arkeo.StdTx = arkeoAddClaimTx;
+
+    const res = await wallet.arkeoSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $arkeoResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $arkeoResults.val(label + " does not support Arkeo");
+  }
+});
+
+$osmosisRewards.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisRewardsTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisLPAdd.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisLPAddTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisLPRemove.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisLPRemoveTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisIBCTransfer.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisIBCTransferTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+$osmosisSwap.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $osmosisResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsOsmosis(wallet)) {
+    const unsigned: core.Osmosis.StdTx = osmosisSwapTx;
+
+    const res = await wallet.osmosisSignTx({
+      addressNList: core.bip32ToAddressNList(`m/44'/118'/0'/0/0`),
+      chain_id: unsigned.chain_id,
+      account_number: unsigned.account_number,
+      sequence: unsigned.sequence,
+      tx: unsigned,
+    });
+    $osmosisResults.val(JSON.stringify(res));
+  } else {
+    const label = await wallet.getLabel();
+    $osmosisResults.val(label + " does not support Osmosis");
+  }
+});
+
+/*
+      Ethereum
+        * segwit: false
+        * mutltisig: false
+        * Bech32: false
+
+*/
+interface EthOperationConfig {
+  handler: (params: any) => Promise<any>;
+  useEIP1559?: boolean;
+  typedDataValue?: "OpenSea" | "EIP712DomainIsPrimaryType" | "longPrimaryTypeString";
+}
+
+let ethEIP1559Selected = false;
+
+const ethButtons = [
+  "ethAddr",
+  "ethTx",
+  "ethSign",
+  "ethSend",
+  "ethVerify",
+  "ethResults",
+  "ethEIP1559",
+  "ethSignTypedData",
+  "ethSignTypedDataAlternate1",
+  "ethSignTypedDataAlternate2",
+].reduce((acc, id) => {
+  acc[id] = $(`#${id}`);
+  return acc;
+}, {} as Record<string, JQuery<HTMLElement>>);
+
+// Initialize ETH path editor
+const ethPathEditor = new BIP39PathEditor("ethPathEditor", "m/44'/60'/0'/0/0");
+
+const performEthOperation = async (e: any, config: EthOperationConfig) => {
+  e.preventDefault();
+  if (!wallet) {
+    ethButtons.ethResults.val("No wallet?");
+    return;
+  }
+
+  if (core.supportsETH(wallet)) {
+    const { hardenedPath, relPath } = wallet.ethGetAccountPaths({
+      coin: "Ethereum",
+      accountIdx: 0,
+    })[0];
+
+    const tx = config.useEIP1559 && ethEIP1559Selected ? txs.ethTx1559 : txs.ethTxLegacy;
+    let typedData: TypedData | undefined;
+
+    switch (config.typedDataValue) {
+      case "OpenSea":
+        typedData = openSeaListNFTMessage;
+        break;
+      case "longPrimaryTypeString":
+        typedData = eip712["longPrimaryTypeString"]["typedData"];
+        break;
+      case "EIP712DomainIsPrimaryType":
+        typedData = eip712["EIP712DomainIsPrimaryType"]["typedData"];
+        break;
+      default:
+        typedData = undefined;
+    }
+    const result = await config.handler({ hardenedPath, relPath, tx, typedData });
+    ethButtons.ethResults.val(result);
+  } else {
+    const label = await wallet.getLabel();
+    ethButtons.ethResults.val(`${label} does not support ETH`);
+  }
+};
+
+ethButtons.ethAddr.on("click", (e) =>
+  performEthOperation(e, {
+    handler: async ({ hardenedPath, relPath }) => {
+      let result = await wallet.ethGetAddress({
+        addressNList: hardenedPath.concat(relPath),
+        showDisplay: false,
+      });
+      result = await wallet.ethGetAddress({
+        addressNList: hardenedPath.concat(relPath),
+        showDisplay: true,
+        address: result,
+      });
+      return result;
+    },
+  })
+);
+
+ethButtons.ethTx.on("click", (e) =>
+  performEthOperation(e, {
+    handler: async ({ tx }) => {
+      const res = await wallet.ethSignTx(tx);
+      return JSON.stringify(res);
+    },
+    useEIP1559: ethEIP1559Selected,
+  })
+);
+
+ethButtons.ethSign.on("click", (e) =>
+  performEthOperation(e, {
+    handler: async () => {
+      // Get custom message from input
+      const customMessage = ($("#ethSignMessage").val() as string)?.trim();
+      if (!customMessage) {
+        return "Error: Please enter a message to sign";
+      }
+      // Convert message to hex
+      const messageHex = "0x" + Buffer.from(customMessage, "utf8").toString("hex");
+
+      // Get path from path editor
+      const addressNList = ethPathEditor.getAddressNList();
+
+      const result = await wallet.ethSignMessage({
+        addressNList,
+        message: messageHex,
+      });
+      const usedPath = ethPathEditor.getPath();
+      return `Path: ${usedPath}\nAddress: ${result.address}\nMessage: "${customMessage}"\nSignature: ${result.signature}`;
+    },
+  })
+);
+
+ethButtons.ethSend.on("click", (e) =>
+  performEthOperation(e, {
+    handler: async ({ tx }) => {
+      if (wallet?.ethSendTx) {
+        const result = await wallet.ethSendTx(tx as core.ETHSignTx);
+        return result.hash;
+      } else {
+        const label = await wallet.getVendor();
+        return label + " does not support ethSendTx";
+      }
+    },
+    useEIP1559: ethEIP1559Selected,
+  })
+);
+
+ethButtons.ethVerify.on("click", (e) =>
+  performEthOperation(e, {
+    handler: async () => {
+      const signerAddress = "0x2068dD92B6690255553141Dfcf00dF308281f763";
+      const result = await wallet.ethVerifyMessage({
+        address: signerAddress,
+        message: "Hello World",
+        signature:
+          "0x61f1dda82e9c3800e960894396c9ce8164fd1526fccb136c71b88442405f7d09721725629915d10bc7cecfca2818fe76bc5816ed96a1b0cebee9b03b052980131b",
+      });
+      return result ? `✅ ${signerAddress} is the signer` : `❌ ${signerAddress} is NOT the signer`;
+    },
+  })
+);
+
+ethButtons.ethEIP1559.on("click", () => {
+  ethEIP1559Selected = !ethEIP1559Selected;
+  ethButtons.ethEIP1559.attr("class", ethEIP1559Selected ? "button" : "button-outline");
+});
+
+const doesRecoveredMatchAddress = (typedData: TypedData, fromAddress: string, signature: string): boolean => {
+  const recoveredAddress = sigUtil.recoverTypedSignature({
+    data: typedData,
+    signature: signature,
+    version: sigUtil.SignTypedDataVersion.V4,
+  });
+  return Web3.utils.toChecksumAddress(recoveredAddress) === Web3.utils.toChecksumAddress(fromAddress);
+};
+
+const ethSignTypedDataHandler = async ({ hardenedPath, relPath, typedData }) => {
+  const { address, signature } = await wallet.ethSignTypedData({
+    typedData,
+    addressNList: hardenedPath.concat(relPath),
+  });
+  const success = doesRecoveredMatchAddress(typedData, address, signature);
+  return (
+    (success ? `✅ "${address}" is the signer` : `❌ "${address}" is NOT the signer`) + `; Signature is: "${signature}"`
+  );
+};
+
+ethButtons.ethSignTypedData.on("click", (e) =>
+  performEthOperation(e, {
+    handler: ethSignTypedDataHandler,
+    typedDataValue: "OpenSea",
+  })
+);
+
+ethButtons.ethSignTypedDataAlternate1.on("click", (e) =>
+  performEthOperation(e, {
+    handler: ethSignTypedDataHandler,
+    typedDataValue: "longPrimaryTypeString",
+  })
+);
+
+ethButtons.ethSignTypedDataAlternate2.on("click", (e) =>
+  performEthOperation(e, {
+    handler: ethSignTypedDataHandler,
+    typedDataValue: "EIP712DomainIsPrimaryType",
+  })
+);
+
+/*
+      ERC-20
+        * segwit: false
+        * mutltisig: false
+        * Bech32: false
+
+*/
+const $erc20DynamicContainer = $("#erc20DynamicContainer");
+
+const $erc20Addr = $("#erc20Addr");
+const $erc20Allowance = $("#erc20Allowance");
+const $erc20Approve = $("#erc20Approve");
+const $erc20BalanceOf = $("#erc20BalanceOf");
+const $erc20TotalSupply = $("#erc20TotalSupply");
+const $erc20Transfer = $("#erc20Transfer");
+const $erc20TransferFrom = $("#erc20TransferFrom");
+
+const $erc20Results = $("#erc20Results");
+const $erc20Submit = $("#erc20Submit");
+
+let erc20Selected: any;
+
+function erc20SetSetSelected(selectedButton: any) {
+  const erc20ButtonContentMap = [
+    {
+      button: $erc20Addr,
+      content: "",
+    },
+    {
+      button: $erc20Allowance,
+      content:
+        "\
+      <input type='text' placeholder='Contract Address' id='erc20ContractAddress' />\
+      <input type='text' placeholder='Owner Address' id='erc20OwnerAddress' />\
+      <input type='text' placeholder='Spender Address' id='erc20SpenderAddress' />\
+      ",
+    },
+    {
+      button: $erc20Approve,
+      content:
+        "\
+      <input type='text' placeholder='Contract Address' id='erc20ContractAddress' />\
+      <input type='text' placeholder='Spender Address' id='erc20SpenderAddress' />\
+      <input type='text' placeholder='Amount' id='erc20Amount' />\
+      ",
+    },
+    {
+      button: $erc20BalanceOf,
+      content:
+        "\
+      <input type='text' placeholder='Contract Address' id='erc20ContractAddress' />\
+      <input type='text' placeholder='Account Address' id='erc20AccountAddress' />\
+      ",
+    },
+    {
+      button: $erc20TotalSupply,
+      content:
+        "\
+      <input type='text' placeholder='Contract Address' id='erc20ContractAddress' />\
+      ",
+    },
+    {
+      button: $erc20Transfer,
+      content:
+        "\
+      <input type='text' placeholder='Contract Address' id='erc20ContractAddress' />\
+      <input type='text' placeholder='Recipient Address' id='erc20RecipientAddress' />\
+      <input type='text' placeholder='Amount' id='erc20Amount' />\
+      ",
+    },
+    {
+      button: $erc20TransferFrom,
+      content:
+        "\
+      <input type='text' placeholder='Contract Address' id='erc20ContractAddress' />\
+      <input type='text' placeholder='Sender Address' id='erc20SenderAddress' />\
+      <input type='text' placeholder='Recipient Address' id='erc20RecipientAddress' />\
+      <input type='text' placeholder='Amount' id='erc20Amount' />\
+      ",
+    },
+  ];
+
+  erc20ButtonContentMap
+    .map((o) => o.button)
+    .forEach((button) => {
+      if (button == selectedButton) {
+        button.attr("class", "button");
+        $erc20DynamicContainer.empty();
+        $erc20DynamicContainer.append(erc20ButtonContentMap.filter((o) => o.button == button)[0].content);
+        erc20Selected = button;
+      } else {
+        button.attr("class", "button-outline");
+      }
+    });
+}
+
+$erc20Addr.on("click", async (e) => {
+  e.preventDefault();
+  erc20SetSetSelected($erc20Addr);
+});
+
+$erc20TotalSupply.on("click", async (e) => {
+  e.preventDefault();
+  erc20SetSetSelected($erc20TotalSupply);
+});
+
+$erc20BalanceOf.on("click", async (e) => {
+  e.preventDefault();
+  erc20SetSetSelected($erc20BalanceOf);
+});
+
+$erc20Allowance.on("click", async (e) => {
+  e.preventDefault();
+  erc20SetSetSelected($erc20Allowance);
+});
+
+$erc20Transfer.on("click", async (e) => {
+  e.preventDefault();
+  erc20SetSetSelected($erc20Transfer);
+});
+
+$erc20Approve.on("click", async (e) => {
+  e.preventDefault();
+  erc20SetSetSelected($erc20Approve);
+});
+
+$erc20TransferFrom.on("click", async (e) => {
+  e.preventDefault();
+  erc20SetSetSelected($erc20TransferFrom);
+});
+
+$erc20Submit.on("click", async () => {
+  if (!wallet) {
+    $erc20Results.val("No wallet?");
+    return;
+  }
+
+  let result: any;
+  let data: any;
+
+  if (core.supportsETH(wallet)) {
+    const { hardenedPath, relPath } = wallet.ethGetAccountPaths({
+      coin: "Ethereum",
+      accountIdx: 0,
+    })[0];
+
+    switch (erc20Selected) {
+      case $erc20Addr:
+        result = await wallet.ethGetAddress({
+          addressNList: hardenedPath.concat(relPath),
+          showDisplay: false,
+        });
+        result = await wallet.ethGetAddress({
+          addressNList: hardenedPath.concat(relPath),
+          showDisplay: true,
+          address: result,
+        });
+        break;
+      case $erc20Allowance:
+        data =
+          "0x" +
+          "dd62ed3e" + // ERC-20 contract allowance function identifier
+          $("#erc20OwnerAddress").val().replace("0x", "").padStart(64, "0") +
+          $("#erc20SpenderAddress").val().replace("0x", "").padStart(64, "0");
+
+        break;
+      case $erc20Approve:
+        data =
+          "0x" +
+          "095ea7b3" + // ERC-20 contract approve function identifier
+          $("#erc20SpenderAddress").val().replace("0x", "").padStart(64, "0") +
+          parseInt($("#erc20Amount").val(), 10).toString(16).padStart(64, "0");
+        break;
+      case $erc20BalanceOf:
+        data =
+          "0x" +
+          "70a08231" + // ERC-20 contract balanceOf function identifier
+          $("#erc20AccountAddress").val().replace("0x", "").padStart(64, "0");
+        break;
+      case $erc20TotalSupply:
+        data = "0x" + "18160ddd"; // ERC-20 contract totalSupply function identifier
+
+        break;
+      case $erc20Transfer:
+        data =
+          "0x" +
+          "a9059cbb" + // ERC-20 contract transfer function identifier
+          $("#erc20RecipientAddress").val().replace("0x", "").padStart(64, "0") +
+          parseInt($("#erc20Amount").val(), 10).toString(16).padStart(64, "0");
+        break;
+      case $erc20TransferFrom:
+        data =
+          "0x" +
+          "23b872dd" + // ERC-20 contract transferFrom function identifier
+          $("#erc20SenderAddress").val().replace("0x", "").padStart(64, "0") +
+          $("#erc20RecipientAddress").val().replace("0x", "").padStart(64, "0") +
+          parseInt($("#erc20Amount").val(), 10).toString(16).padStart(64, "0");
+        break;
+      default:
+        console.info("oops", erc20Selected);
+        return;
+    }
+    if (erc20Selected != $erc20Addr) {
+      result = await wallet.ethSignTx({
+        addressNList: hardenedPath.concat(relPath),
+        nonce: "0x0",
+        gasPrice: "0x5FB9ACA00",
+        gasLimit: "0x186A0",
+        value: "0x00",
+        to: $("#erc20ContractAddress").val(),
+        chainId: 1,
+        data: data,
+      });
+    }
+  } else {
+    const label = await wallet.getLabel();
+    $erc20Results.val(label + " does not support ETH");
+  }
+
+  console.info(result);
+  $erc20Results.val(JSON.stringify(result, null, 4));
+});
+
+/*
+      Bitcoin
+        * segwit: false
+        * mutltisig: true
+
+*/
+const $btcAddr = $("#btcAddr");
+const $btcTx = $("#btcTx");
+const $btcSign = $("#btcSign");
+const $btcVerify = $("#btcVerify");
+const $btcResults = $("#btcResults");
+
+// Initialize BTC path editor
+const btcPathEditor = new BIP39PathEditor("btcPathEditor", "m/44'/0'/0'/0/0");
+
+$btcAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    //coin 0 (mainnet bitcoin)
+    //path 0
+    const res = await wallet.btcGetAddress({
+      addressNList: [0x80000000 + 44, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+      coin: "Bitcoin",
+      scriptType: core.BTCInputScriptType.SpendAddress,
+      showDisplay: true,
+    });
+    $btcResults.val(res);
+  } else {
+    const label = await wallet.getLabel();
+    $btcResults.val(label + " does not support BTC");
+  }
+});
+
+$btcTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResults.val("No wallet?");
+    return;
+  }
+
+  if (core.supportsBTC(wallet)) {
+    const txid = "b3002cd9c033f4f3c2ee5a374673d7698b13c7f3525c1ae49a00d2e28e8678ea";
+    const hex =
+      "010000000181f605ead676d8182975c16e7191c21d833972dd0ed50583ce4628254d28b6a3010000008a47304402207f3220930276204c83b1740bae1da18e5a3fa2acad34944ecdc3b361b419e3520220598381bdf8273126e11460a8c720afdbb679233123d2d4e94561f75e9b280ce30141045da61d81456b6d787d576dce817a2d61d7f8cb4623ee669cbe711b0bcff327a3797e3da53a2b4e3e210535076c087c8fb98aef60e42dfeea8388435fc99dca43ffffffff0250ec0e00000000001976a914f7b9e0239571434f0ccfdba6f772a6d23f2cfb1388ac10270000000000001976a9149c9d21f47382762df3ad81391ee0964b28dd951788ac00000000";
+
+    const inputs = [
+      {
+        addressNList: [0x80000000 + 44, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+        scriptType: core.BTCInputScriptType.SpendAddress,
+        amount: String(10000),
+        vout: 1,
+        txid: txid,
+        tx: btcTxJson,
+        hex,
+      },
+    ];
+
+    const outputs = [
+      {
+        address: "1MJ2tj2ThBE62zXbBYA5ZaN3fdve5CPAz1",
+        addressType: core.BTCOutputAddressType.Spend,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        amount: String(10000 - 1000),
+        isChange: false,
+      },
+    ];
+
+    const res = await wallet.btcSignTx({
+      coin: "Bitcoin",
+      inputs: inputs,
+      outputs: outputs,
+      version: 1,
+      locktime: 0,
+    });
+
+    $btcResults.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $btcResults.val(label + " does not support BTC");
+  }
+});
+
+$btcSign.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    // Get custom message from input
+    const customMessage = ($("#btcSignMessage").val() as string)?.trim();
+    if (!customMessage) {
+      $btcResults.val("Error: Please enter a message to sign");
+      return;
+    }
+
+    // Get path from path editor
+    const addressNList = btcPathEditor.getAddressNList();
+
+    const res = await wallet.btcSignMessage({
+      addressNList,
+      coin: "Bitcoin",
+      scriptType: core.BTCInputScriptType.SpendAddress,
+      message: customMessage,
+    });
+    const usedPath = btcPathEditor.getPath();
+    $btcResults.val(
+      `Path: ${usedPath}\nAddress: ${res.address}\nMessage: "${customMessage}"\nSignature: ${res.signature}`
+    );
+  } else {
+    const label = await wallet.getLabel();
+    $btcResults.val(label + " does not support BTC");
+  }
+});
+
+$btcVerify.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const res = await wallet.btcVerifyMessage({
+      address: "1FH6ehAd5ZFXCM1cLGzHxK1s4dGdq1JusM",
+      coin: "Bitcoin",
+      signature:
+        "20a037c911044cd6c851b6508317d8892067b0b62074b2cf1c0df9abd4aa053a3c243ffdc37f64d7af2c857128eafc81947c380995596615e5dcc313a15f512cdd",
+      message: "Hello World",
+    });
+    $btcResults.val(res ? "✅" : "❌");
+  } else {
+    const label = await wallet.getLabel();
+    $btcResults.val(label + " does not support BTC");
+  }
+});
+
+/*
+      Litecoin
+        * segwit: true
+        * mutltisig: true
+
+*/
+const $ltcAddr = $("#ltcAddr");
+const $ltcTx = $("#ltcTx");
+const $ltcSign = $("#ltcSign");
+const $ltcResults = $("#ltcResults");
+
+const ltcBip44 = {
+  scriptType: core.BTCInputScriptType.SpendAddress,
+  addressNList: [0x80000000 + 44, 0x80000000 + 2, 0x80000000 + 0, 0, 0],
+};
+
+$ltcAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $ltcResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const res = await wallet.btcGetAddress({
+      addressNList: ltcBip44.addressNList,
+      coin: "Litecoin",
+      scriptType: ltcBip44.scriptType,
+      showDisplay: true,
+    });
+    $ltcResults.val(res);
+  } else {
+    const label = await wallet.getLabel(); // should be LYXTv5RdsPYKC4qGmb6x6SuKoFMxUdSjLQ
+    $ltcResults.val(label + " does not support Litecoin");
+  }
+});
+
+$ltcTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $ltcResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const txid = "1de79c706f34c81bbefad49a9ff8d12b6ca86b77605a1998505e4f8792a5892d";
+    const hex =
+      "010000000196f5704ef948abb958f32ff216112d3283142baf50723833c378882c14a9adea010000006a47304402207c899ba5197a23b1f3cc4b3621abbc682b5142f3ae29af4b951952573f6c82a002203fd7f038aa8403d2c06fd32c237ab4e915939c25aafa7bcb06fb0ddd46afbfd3012103eddbce765b6d7ae1c91b779696e8b8f72ce444070f83beba2f823af76fd4dfebffffffff0290680a00000000001976a91491e975a0238fa1dfff703e50f062e2544a3e372088aca6791100000000001976a91415757f526dc67b52ae9f74918db532eebc39608688ac00000000";
+
+    const inputs = [
+      {
+        addressNList: ltcBip44.addressNList,
+        scriptType: core.BTCInputScriptType.SpendAddress,
+        amount: String(2160258),
+        vout: 0,
+        txid,
+        segwit: false,
+        tx: ltcTxJson,
+        hex,
+      },
+    ];
+
+    const outputs = [
+      {
+        address: "LLe4PciAJgMMJSAtQQ5nkC13t6SSMmERJ3",
+        addressType: core.BTCOutputAddressType.Spend,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        amount: String(261614),
+        isChange: false,
+      },
+    ];
+
+    const res = await wallet.btcSignTx({
+      coin: "Litecoin",
+      inputs,
+      outputs,
+      version: 1,
+      locktime: 0,
+    });
+    $ltcResults.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $ltcResults.val(label + " does not support Litecoin");
+  }
+});
+
+$ltcSign.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $ltcResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const res = await wallet.btcSignMessage({
+      addressNList: ltcBip44.addressNList,
+      coin: "Litecoin",
+      scriptType: core.BTCInputScriptType.SpendAddress,
+      message: "Hello World",
+    });
+    $ltcResults.val(res.address + " " + res.signature);
+    // Address: LYXTv5RdsPYKC4qGmb6x6SuKoFMxUdSjLQ
+    // Signature: 1f835c7efaf953e059e7074afa954c5a8535be321f48e393e125e2a839d1721b495b935df1162c2b69f3e698167b75ab8bfd2c9c203f6070ff701ebca49653a056
+  } else {
+    const label = await wallet.getLabel();
+    $ltcResults.val(label + " does not support Litecoin");
+  }
+});
+
+/*
+      Dogecoin
+        * segwit: false
+        * mutltisig: true
+
+ */
+
+const $dogeAddr = $("#dogeAddr");
+const $dogeTx = $("#dogeTx");
+const $dogeResults = $("#dogeResults");
+
+const dogeBip44 = {
+  scriptType: core.BTCInputScriptType.SpendAddress,
+  addressNList: [0x80000000 + 44, 0x80000000 + 3, 0x80000000 + 0],
+};
+$dogeAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $dogeResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const res = await wallet.btcGetAddress({
+      addressNList: dogeBip44.addressNList.concat([0, 0]),
+      coin: "Dogecoin",
+      scriptType: dogeBip44.scriptType,
+      showDisplay: true,
+    });
+    $dogeResults.val(res);
+  } else {
+    const label = await wallet.getLabel(); // should be DQTjL9vfXVbMfCGM49KWeYvvvNzRPaoiFp for alcohol abuse
+    $dogeResults.val(label + " does not support DOGE");
+  }
+});
+
+$dogeTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $dogeResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const txid = "4ab8c81585bf61ddcba03f4b2f4958b3800d68b02874f4955e258775cb3e7068";
+    const hex =
+      "01000000048831c8a8c7f06e5f4ecccb789cc9de0fc843208797652ff9edf6edaa64d02789010000006a473044022070e25a73ceebaf5b3a35d5e4930ebba77957a2fe485b9dcbaf982a7c63d4baab02206e75dcc4258db29a2803d6a14112d3d81f93ec23f9b2a61bfe8102d764d7c6390121031b49bb2c43daac784377bcca83c41f781007626e6e8b66cda9f57fed11494359feffffff52a8a6ac8ea9b436069c160caae68b2eb0a5b713a7b838179833af5a339e48e9000000006a47304402206b3aa1a4656d4859b87512a5fb50c73f0f6e05d45fa027850a3e1eb4f927675402201fb1c52d85380727d28bea7a21d434bed2d57d3a120082c6c69d578b4f3da07c0121033034cf66b3b153a81713b3ddbcdffd92c34c46510353cf01b237fcfbcf1348bdfeffffff35f6938fd9d9077d913bd6cfc546cbadb17d4db6ccb67d87a1f89e562d6bed8e000000006b483045022100a0e8a73fc2358a206a73a78582fd7ebba2fb08487aca78aaa89cbf7f9805da0102207704f4f27ff6297b11acd74f8e3f28d924c4006ac0d37dd37bbdba1ef8f401ae0121038ac65cabea63b92d3aabd3f17591c23bbec73b87220a3f0325fe2de9e62107e3feffffff07cd534960ea57fdb4195d3de7dae1feb1e630a022c08baca2f2423f4d190a27010000006a47304402203c89ade05e93ee9cb9bfa0703be55a76abd40330108a5e5272bcd0c8338c35df022042d8cb34275e87df1b77f19e9dde5da553b98bca67c1c332a53392b32d55ba580121038291eee31aa046a00938dda548c0c948f57bf5dc6e534abbe0d5078a6ce083a0feffffff02b8adfa31000000001976a9146ef1cda5c24d47934853aeccce14163e3a18be1388ac02bd9348080000001976a914d3f096cbc84bd6daf7e7fe2700c32548ca2f23f188acadd31600";
+
+    const inputs = [
+      {
+        addressNList: dogeBip44.addressNList.concat([0, 0]),
+        scriptType: core.BTCInputScriptType.SpendAddress,
+        amount: String(35577380098),
+        vout: 1,
+        txid: txid,
+        segwit: false,
+        tx: dogeTxJson,
+        hex,
+      },
+    ];
+
+    const outputs = [
+      {
+        address: "DMEHVGRsELY5zyYbfgta3pAhedKGeaDeJd",
+        addressType: core.BTCOutputAddressType.Spend,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        amount: String(35577380098),
+        isChange: false,
+      },
+    ];
+
+    const res = await wallet.btcSignTx({
+      coin: "Dogecoin",
+      inputs,
+      outputs,
+      version: 1,
+      locktime: 0,
+    });
+    $dogeResults.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $dogeResults.val(label + " does not support Litecoin");
+  }
+});
+
+/*
+      Bitcoin Cash
+        * segwit: false
+        * mutltisig: true
+
+ */
+
+const $bchAddr = $("#bchAddr");
+const $bchTx = $("#bchTx");
+const $bchResults = $("#bchResults");
+
+const bchBip44 = {
+  scriptType: core.BTCInputScriptType.SpendAddress,
+  addressNList: [0x80000000 + 44, 0x80000000 + 145, 0x80000000 + 0],
+};
+
+$bchAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $bchResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const res = await wallet.btcGetAddress({
+      addressNList: bchBip44.addressNList.concat([0, 0]),
+      coin: "BitcoinCash",
+      scriptType: bchBip44.scriptType,
+      showDisplay: true,
+    });
+    $bchResults.val(res);
+  } else {
+    const label = await wallet.getLabel(); // KK: bitcoincash:qzqxk2q6rhy3j9fnnc00m08g4n5dm827xv2dmtjzzp
+    $bchResults.val(label + " does not support BCH");
+  }
+});
+
+$bchTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $bchResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const txid = "35ec5b47eea3b45efb062c6fabad43987a79b855dc42630b34f8d26d4a646a2e";
+    const hex =
+      "0100000002a90f75f5924be1fb8147885f6212fefeed3d192eb23a737265f01c822aa74be9000000006b48304502210092dbd26379c6a707b5974bf9ce242baf151a2cef95a5644f6bd4fa05bcbf433e0220125c3647fe473a7e9bf89cb092e1f5e2b26f10a33a12c23b2cfbf2bb1d72c6324121035942ab1589fb2f85c0b3e0c9a37b8ea3092ac749fcbc20733ed227322b5da9ecffffffffbaa5bc3a01a705c377b3ee88ae21ca70ee9d3694f05c466f420cc2bd1951afe5000000006b483045022100a79147c5cf806a2bb3bb6619113cc4bf9b522aaf529ea1b34a93b99bd33054020220019df030c623c9e782f23e755fa9259ec708427606cce8302d5a125e4147838a4121035942ab1589fb2f85c0b3e0c9a37b8ea3092ac749fcbc20733ed227322b5da9ecffffffff0188c7d200000000001976a914806b281a1dc91915339e1efdbce8ace8dd9d5e3388ac00000000";
+
+    const inputs = [
+      {
+        addressNList: bchBip44.addressNList.concat([0, 0]),
+        scriptType: core.BTCInputScriptType.SpendAddress,
+        amount: String(13813640),
+        vout: 0,
+        txid: txid,
+        segwit: false,
+        hex,
+      },
+    ];
+
+    const outputs = [
+      {
+        address: (await wallet.btcSupportsScriptType("BitcoinCash", core.BTCInputScriptType.CashAddr))
+          ? "bitcoincash:qq5mg2xtp9y5pvvgy7m4k2af5a7s5suulueyywgvnf"
+          : "14oWXZFPhgP9DA3ggPzhHpUUaikDSjAuMC",
+        addressType: core.BTCOutputAddressType.Spend,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        amount: String(13813640),
+        isChange: false,
+      },
+    ];
+
+    const res = await wallet.btcSignTx({
+      coin: "BitcoinCash",
+      inputs,
+      outputs,
+      version: 1,
+      locktime: 0,
+    });
+    $bchResults.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $bchResults.val(label + " does not support Litecoin");
+  }
+});
+
+/*
+       Dash
+        * segwit: false
+        * mutltisig: true
+
+ */
+
+const $dashAddr = $("#dashAddr");
+const $dashTx = $("#dashTx");
+const $dashResults = $("#dashResults");
+
+const dashBip44 = {
+  scriptType: core.BTCInputScriptType.SpendAddress,
+  addressNList: [0x80000000 + 44, 0x80000000 + 5, 0x80000000 + 0],
+};
+
+$dashAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $dashResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const res = await wallet.btcGetAddress({
+      addressNList: dashBip44.addressNList.concat([0, 0]),
+      coin: "Dash",
+      scriptType: dashBip44.scriptType,
+      showDisplay: true,
+    });
+    $dashResults.val(res);
+  } else {
+    const label = await wallet.getLabel();
+    $dashResults.val(label + " does not support Dash");
+  }
+});
+
+$dashTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $dashResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const txid = "94b3bbe89e5106d93d07be311a543958fa0de127d4bf747e9102c43e92cbb55f";
+    const hex =
+      "0100000001816b126842a9703a2c003cd32108d33b345bce68726bb4341fccf3703704c605000000006b483045022100f23368614d166894e5c75e3a99413b72b30ce45d13c00a50e836380819582c8602206bee0e276d684c794becf27f23426d0da457fcfedbb8c4a86bd3657ca357ee1c0121036ac34cb12ac492c0eb0d1a07bd73a5a5f08bc6ba27b710276073704de9912921ffffffff01f7984b00000000001976a914ed52e17e6d182a28148c3719385ced4e30b5c0bb88ac00000000";
+
+    const inputs = [
+      {
+        addressNList: dashBip44.addressNList.concat([0, 0]),
+        scriptType: core.BTCInputScriptType.SpendAddress,
+        amount: String(4954359),
+        vout: 0,
+        txid: txid,
+        segwit: false,
+        tx: dashTxJson,
+        hex,
+      },
+    ];
+
+    const outputs = [
+      {
+        address: "XexybzTUtH9V9eY4UJN2aCcBT3utan5C8N",
+        addressType: core.BTCOutputAddressType.Spend,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        amount: String(4000000),
+        isChange: false,
+      },
+    ];
+
+    const res = await wallet.btcSignTx({
+      coin: "Dash",
+      inputs,
+      outputs,
+      version: 1,
+      locktime: 0,
+    });
+    $dashResults.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $dashResults.val(label + " does not support Dash");
+  }
+});
+
+/*
+       DigiByte
+        * segwit: true
+        * multisig: true
+
+ */
+const $dgbAddr = $("#dgbAddr");
+const $dgbTx = $("#dgbTx");
+const $dgbResults = $("#dgbResults");
+
+const dgbBip44 = {
+  scriptType: core.BTCInputScriptType.SpendAddress,
+  addressNList: [0x80000000 + 44, 0x80000000 + 20, 0x80000000 + 0],
+};
+
+$dgbAddr.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $dgbResults.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const res = await wallet.btcGetAddress({
+      addressNList: dgbBip44.addressNList.concat([0, 0]),
+      coin: "DigiByte",
+      scriptType: dgbBip44.scriptType,
+      showDisplay: true,
+    });
+    $dgbResults.val(res);
+  } else {
+    const label = await wallet.getLabel();
+    $dgbResults.val(label + " does not support Dash");
+  }
+});
+
+$dgbTx.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $dgbResults.val("No wallet?");
+    return;
+  }
+
+  // use all mnemonic as there is no valid tx on alcohol abuse to use for Native signing
+  await wallet.loadDevice({
+    mnemonic: "all all all all all all all all all all all all",
+  });
+
+  if (core.supportsBTC(wallet)) {
+    const inputs = [
+      {
+        addressNList: dgbBip44.addressNList.concat([0, 0]),
+        scriptType: core.BTCInputScriptType.SpendAddress,
+        amount: String(480000000),
+        vout: 15,
+        txid: "be150359df4123b379f1f12de978bfced92644645da17b97c7613879f4306a90",
+        tx: null,
+        hex: "01000000010b89406fd53f648dbf5cc7a46443794487684833c4bb7a067c86bdcf88362d4b010000006b4830450221009b38f01ca6b06c9fddb5d17ecaf306b140181074e06d50d38b4f61bc81c34d0202200eb9d37f551f6599a3488a8215cf53a347ced76b1dfb1c171855390a5576cd5a012102ee6d4720bc42ae172a1b1fbd1c0fccf4b9f364054f5ba1681f5e206c3b3a4d65ffffffff14486b9e7e750000001976a914f972645c9db830433fe9672b55452b4310c9501288ac0066a957160000001976a914584df25dff6f9eff9a86f2a49807249417913de288ac00bb4547170000001976a914cf934b123f7d1d0e6ecceff45dd881c6b3a1a7c588ac0020bcbe000000001976a91445ef856d2aa149ad66c4f98b115cd53ac88bcbbe88ac0063fe4e090000001976a91464d0c1a15eedb75f74a05b7282bbfc425e9a41ef88ac008b10e72e0300001976a91423cacb5aa41a375e057a38920396e889dd431e4d88ac6b884a1e0f0000001976a9149a32a47d48569012e3539a4be52c9436af9337a788ac003d7bc1210000001976a9147ba2fcb7d0d1321d8501019c2d9f68848e70bf7a88ac00389c1c0000000017a914d3b07c1aaea886f8ceddedec440623f812e49ddc87599e220afc0000001976a914e05ed2af3b5e20f3481e17fa26ef220a70237d7f88ac5475e2d91c0000001976a9147403f2f35e9c9e1f465a34d03afb7ff85f50770588acc9a9ce043c0000001976a914510fffca0668d410aea742e95a2fefa7952f695e88acf8f71c55890000001976a914916014ab503133671da74cfa18570debc332d63888acdfdeae45000000001976a9149cfc24e08cb9189839b0b5c973dec6cc1e1e662488ac8d10f92b954000001976a91433eed4c1b486b6c51824eab5a5d25dc47e0acc7e88ac00389c1c000000001976a914a4b8f22d44a76f96e035a75e01d55fc4cad081e188ac855ed4696f0000001976a9148d18463cb1e415242e49dfd3154a0edfcf16f25988ac439d5ff7180000001976a9144227b8ea4d92a707402bc96378a19ff5d83c5f9088ac9d2724980e0000001976a914b721f681fdbf9541cc5e2aed31a1fbb16a727fdf88ac893d1cf2e20000001976a91442f1d1103b1e9e10efdb5a0b1b88dfe627467dc288ac00000000",
+      },
+      {
+        addressNList: dgbBip44.addressNList.concat([0, 0]),
+        scriptType: core.BTCInputScriptType.SpendAddress,
+        amount: String(10000000),
+        vout: 0,
+        txid: "528ec23eaf123282e9bce297ebb3edfb05e8b4d5875cbc9c271a98d72a202340",
+        tx: null,
+        hex: "0100000001442377be8a2c1d8769dd417382f8ac1a35f33c86de89e2dcf997522e7ae9e6b7000000006a473044022004f4072085e7a9e1f84cb77653f02f7a5b301b3d3514fe750e86d42f617c429a0220338f779601a38ff18c7adfd1a1ccd8f723de12ff4f9c41b7b72f1c0f6f4738ac012103723d91852ec39078fb9d167fe2c4e86be1325057d707ab69ce625699d86a537fffffffff0280969800000000001976a914a4b8f22d44a76f96e035a75e01d55fc4cad081e188ac66e00c16000000001976a9144afe51fbe5fb6cd4814ce74b31d7535a5f4a63bc88ac00000000",
+      },
+    ];
+
+    const outputs = [
+      {
+        address: "SWpe93hQL2pLUDLy7swsDPWQJGCHSsgmun",
+        addressType: null,
+        scriptType: core.BTCOutputScriptType.PayToMultisig,
+        amount: String(400000000),
+        isChange: false,
+      },
+      {
+        address: "DNLcBry65dHehGExGYjBkM8kxDYr7mZ3BT",
+        addressType: null,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        relpath: "1/9",
+        amount: String(90000000),
+        isChange: true,
+        index: 9,
+      },
+    ];
+
+    const res = await wallet.btcSignTx({
+      coin: "DigiByte",
+      inputs,
+      outputs,
+      version: 1,
+      locktime: 0,
+    });
+    $dgbResults.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $dgbResults.val(label + " does not support Dash");
+  }
+
+  // set mnemonic back to alcohol abuse
+  await wallet.loadDevice({ mnemonic });
+});
+
+/*
+      Bitcoin (segwit)
+        * segwit: true
+        * mutltisig: true
+ */
+
+const $btcAddrSegWit = $("#btcAddrSegWit");
+const $btcAddrSegWitNative = $("#btcAddrSegWitNative");
+const $btcTxSegWit = $("#btcTxSegWit");
+const $btcTxSegWitNative = $("#btcTxSegWitNative");
+const $btcResultsSegWit = $("#btcResultsSegWit");
+
+$btcAddrSegWit.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResultsSegWit.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    //coin 0 (mainnet bitcoin)
+    //path 0
+    const res = await wallet.btcGetAddress({
+      addressNList: [0x80000000 + 49, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+      coin: "Bitcoin",
+      scriptType: core.BTCInputScriptType.SpendP2SHWitness,
+      showDisplay: true,
+    });
+
+    $btcResultsSegWit.val(res);
+  } else {
+    const label = await wallet.getLabel();
+    $btcResultsSegWit.val(label + " does not support BTC");
+  }
+});
+
+$btcAddrSegWitNative.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResultsSegWit.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    //coin 0 (mainnet bitcoin)
+    //path 0
+    const res = await wallet.btcGetAddress({
+      addressNList: [0x80000000 + 84, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+      coin: "Bitcoin",
+      scriptType: core.BTCInputScriptType.SpendWitness,
+      showDisplay: true,
+    });
+    $btcResultsSegWit.val(res);
+  } else {
+    const label = await wallet.getLabel();
+    $btcResultsSegWit.val(label + " does not support BTC");
+  }
+});
+
+$btcTxSegWit.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResultsSegWit.val("No wallet?");
+    return;
+  }
+  if (core.supportsBTC(wallet)) {
+    const txid = "609410a9eac51cdce2b9c1911c7b8705bc566e164bca07ae25f2dee87b5b6a91";
+    const hex =
+      "01000000021b09436d8f9fae331e8810ca8ddf5b2bac1c95338a98280ad75efb6773d54a03000000006b48304502210081734b9b58d109997241c85806e6a5c97ba79f4a76ddb98eb227626b21ac1d290220534bee7f3f2a1803b851570b62825a589b5989f69afa44ddee5b591b8f822d3d012103fa044f4e622a9dc7a877155efad20816c6994f95bd1dc21c339a820395a32e01ffffffffe4b64ecf01f1b2e2a8c0ca86662fada7abbb991e9b4974217f5977623d515ea1010000006b4830450221008a2c95c61db777e15ebb7220c9a84565080ed87b97778a0417854fefa87e447202205dafb62309770a98868737d25bc7779caffa4b50993c36c93acf1f07a5d6d69b012102000b4b1051a63e82eeede1f1990ab226685f83ba104a0946edc740e17ce2958bffffffff02a08601000000000017a91463c4b3af0eb54b8b58b07fbde95a4ab3af3b8735874f161100000000001976a91430f7daeb4336f786cb0cf3bb162d83393681ca2d88ac00000000";
+
+    const inputs = [
+      {
+        addressNList: [0x80000000 + 49, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+        amount: String(100000),
+        vout: 0,
+        txid: txid,
+        scriptType: core.BTCInputScriptType.SpendP2SHWitness,
+        tx: btcSegWitTxJson,
+        hex,
+      },
+    ];
+
+    const outputs: core.BTCSignTxOutput[] = [
+      {
+        address: "3Eq3agTHEhMCC8sZHnJJcCcZFB7BBSJKWr",
+        addressType: core.BTCOutputAddressType.Spend,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        amount: String(89869),
+        isChange: false,
+      },
+    ];
+    const res = await wallet.btcSignTx({
+      coin: "Bitcoin",
+      inputs: inputs,
+      outputs: outputs,
+      version: 1,
+      locktime: 0,
+    });
+    $btcResultsSegWit.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $btcResultsSegWit.val(label + " does not support BTC");
+  }
+});
+
+$btcTxSegWitNative.on("click", async (e) => {
+  e.preventDefault();
+  if (!wallet) {
+    $btcResultsSegWit.val("No wallet?");
+    return;
+  }
+
+  // use all mnemonic as there is no valid tx on alcohol abuse to use for Native signing
+  await wallet.loadDevice({
+    mnemonic: "all all all all all all all all all all all all",
+  });
+
+  if (core.supportsBTC(wallet)) {
+    const txid = "fa80a9949f1094119195064462f54d0e0eabd3139becd4514ae635b8c7fe3a46";
+    const hex =
+      "01000000000101360d7a720e95a6068678eb08e91b3a8a4774222c9f34becf57d0dc4329e0a686000000001716001495f41f5c0e0ec2c7fe27f0ac4bd59a5632a40b5fffffffff02d224000000000000160014ece6935b2a5a5b5ff997c87370b16fa10f16441088ba04000000000017a914dfe58cc93d35fb99e15436f47d3bbfce820328068702483045022100f312e8246e6a00d21fd762f12231c5fb7a20094a32940b9a84e28d712a5ced9b02203b9124d7a94aa7eb1e090ceda32e884511d7068b8d47593aa46537900e3e37d40121037e8bf05c6c7223cfba3ea484ecd61ee910ae38609ea89b4a4839beed2186b3fb00000000";
+
+    const inputs = [
+      {
+        addressNList: [0x80000000 + 84, 0x80000000 + 0, 0x80000000 + 0, 0, 0],
+        amount: String(9426),
+        vout: 0,
+        txid: txid,
+        scriptType: core.BTCInputScriptType.SpendWitness,
+        tx: btcBech32TxJson,
+        hex,
+      },
+    ];
+
+    const outputs: core.BTCSignTxOutput[] = [
+      {
+        address: "bc1qc5dgazasye0yrzdavnw6wau5up8td8gdqh7t6m",
+        addressType: core.BTCOutputAddressType.Spend,
+        scriptType: core.BTCOutputScriptType.PayToAddress,
+        amount: String(1337),
+        isChange: false,
+      },
+    ];
+    const res = await wallet.btcSignTx({
+      coin: "Bitcoin",
+      inputs: inputs,
+      outputs: outputs,
+      version: 1,
+      locktime: 0,
+    });
+    $btcResultsSegWit.val(res.serializedTx);
+  } else {
+    const label = await wallet.getLabel();
+    $btcResultsSegWit.val(label + " does not support BTC");
+  }
+
+  // set mnemonic back to alcohol abuse
+  await wallet.loadDevice({ mnemonic });
+});

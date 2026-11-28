@@ -1,0 +1,18 @@
+version: 2.1
+
+# CI has migrated to GitHub Actions (.github/workflows/ci.yml)
+# This config exists only because the CircleCI integration cannot be
+# removed at the org level. It runs a no-op so the status check passes.
+
+jobs:
+  noop:
+    docker:
+      - image: cimg/base:current
+    steps:
+      - run: echo "CI moved to GitHub Actions"
+
+workflows:
+  version: 2
+  placeholder:
+    jobs:
+      - noop

@@ -1,0 +1,20 @@
+{
+  "name": "@keepkey/hdwallet-keepkey-chromeusb",
+  "version": "1.53.16",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "dist/index.js",
+  "source": "src/index.ts",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc --build",
+    "clean": "rm -rf dist node_modules tsconfig.tsbuildinfo",
+    "prepublishOnly": "yarn clean && yarn build"
+  },
+  "dependencies": {
+    "@keepkey/hdwallet-core": "1.53.16",
+    "@keepkey/hdwallet-keepkey": "1.53.16"
+  }
+}
